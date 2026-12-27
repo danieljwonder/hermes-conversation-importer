@@ -1,4 +1,6 @@
-# Upstream proposal (draft, not submitted)
+# Upstream proposal
+
+Feature request: [Let plugins preserve original timestamps when importing foreign sessions](https://github.com/NousResearch/hermes-agent/issues/177179). This request is separate from any plugin catalog submission.
 
 ## Support dated, idempotent imports through a documented plugin interface
 
@@ -15,6 +17,6 @@ Proposed scope:
 
 ## Reader and writer transition
 
-Keep the version-gated writer in the private build only. Once a supported release reaches the target host, verify its actual contract against disposable profiles. Include a profile seeded with previous imports, a fresh profile, and a repeat pass. Compare timestamps, titles, source, branch identities, search hits, backup integrity and failure behaviour. Existing chats must not require re-import. If supported provenance is narrower, define how to preserve the remaining metadata before switching.
+The experimental build uses a version-gated writer that relies on internal Hermes APIs. Once a supported release is available, verify its contract against disposable profiles. Include a profile seeded with previous imports, a fresh profile, and a repeat pass. Compare timestamps, titles, source, branch identities, search hits, backup integrity and failure behaviour. Existing chats must not require re-import. If supported provenance is narrower, define how to preserve the remaining metadata before switching.
 
-For the catalog build remove private imports, direct storage access and fallback writes. Declare a tested minimum Hermes version. Validate a clean checkout, test actual Desktop installation and review privacy disclosures before any publication. Do not require a separate history viewer.
+Before a catalog submission, remove private API imports, direct storage access and fallback writes. Declare a tested minimum Hermes version. Validate a clean checkout, test actual Desktop installation and review privacy disclosures. Do not require a separate history viewer.
