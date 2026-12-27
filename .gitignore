@@ -1,0 +1,11 @@
+*
+!/.gitignore
+!/README.md
+!/plugin.yaml
+!/__init__.py
+!/dashboard/
+!/dashboard/manifest.json
+!/dashboard/plugin_api.py
+!/desktop/
+!/desktop/plugin.js
+!/test_import.py
