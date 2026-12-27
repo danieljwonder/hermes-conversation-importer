@@ -21,10 +21,18 @@ from pathlib import Path, PurePosixPath
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
 from hermes_constants import get_hermes_home
+from hermes_cli import __version__ as HOST_VERSION
 from persistence_assembly import open_persistence, profile_scope
-from persistence.sqlite.housekeeping._portability import (
-    _validate_import_payload, _import_session_row, new_session_id,
-)
+
+
+# Only this adapter may use the version-specific SQLite import machinery.
+def private_writer():
+    if HOST_VERSION != '1.1.1':
+        raise RuntimeError('Writer disabled: untested Hermes version')
+    from persistence.sqlite.housekeeping._portability import (
+        _validate_import_payload, _import_session_row, new_session_id,
+    )
+    return _validate_import_payload, _import_session_row, new_session_id
 
 MiB = 1024**2
 HOME = Path(get_hermes_home()).resolve()
@@ -118,7 +126,7 @@ def render(m, source):
     return role, ('\n'.join(chunks) or '[Empty message]').encode("utf8", "backslashreplace").decode()
 
 
-def branches(source, cid, c, label):
+def branches(source, cid, c):
     if source=='claude':
         nodes = {m['uuid']:(m.get('parent_message_uuid'),m) for m in c['chat_messages']}
         main = next(reversed(nodes),None)
@@ -166,7 +174,7 @@ def branches(source, cid, c, label):
         if not messages:
             continue
         key = cid if not number else cid+':branch:'+leaf
-        origin = dict(tool=source,account=label,foreign_session_id=label+':'+key,
+        origin = dict(tool=source,foreign_session_id=source+':'+key,
                       original_id=key,leaf=leaf,stamps=stamps,preamble=preamble,fingerprint=digest([messages,preamble]))
         yield dict(lineage=lineage,source=source,title=title+(f' [branch {number}]' if number else ''),
                    started_at=base or messages[0]['timestamp'],ended_at=max(t for _,t in stamps),
@@ -204,12 +212,12 @@ def family(source, cid, c):
     return cid
 
 
-def candidates(stage, source, group, label, counts):
+def candidates(stage, source, group, counts):
     rows = []
     seen = set()
     total = 0
     for cid,body in stage.execute('select cid,body from raw where source=? and family=? order by score desc,cid',(source,group)):
-        for row in branches(source,cid,json.loads(body),label):
+        for row in branches(source,cid,json.loads(body)):
             chain = tuple(row.pop('lineage'))
             if source=='chatgpt' and chain and chain in seen:
                 counts['repeat_paths']+=1
@@ -227,15 +235,13 @@ def candidates(stage, source, group, label, counts):
             if cid!=primary and chain and any(len(other)>len(chain) and other[:len(chain)]==chain for _,other,_ in rows):
                 counts['repeat_paths']+=1
                 continue
-            o['foreign_session_id'] = label+':'+group+('' if ':branch:' not in o['original_id'] else ':branch:'+o['leaf'])
+            o['foreign_session_id'] = source+':'+group+('' if ':branch:' not in o['original_id'] else ':branch:'+o['leaf'])
             if cid!=primary:
                 o['hold'] = True
             o['family'] = group
         yield row
 
-def plan(path, label, stage, table):
-    if not re.fullmatch('[a-z0-9][a-z0-9_-]{0,31}',label):
-        raise ValueError('invalid account label')
+def plan(path, stage, table):
     counts = Counter()
     stage.executescript('create table raw(source,cid,score,body,family,primary key(source,cid)); create index families on raw(source,family); create table batch(status,title,body)')
     for source,cid,c in records(path):
@@ -251,7 +257,7 @@ def plan(path, label, stage, table):
     for source,group in stage.execute('select distinct source,family from raw order by source,family'):
         counts[source]+=1
         n = 0
-        for row in candidates(stage,source,group,label,counts):
+        for row in candidates(stage,source,group,counts):
             status = 'review' if row['origin'].get('hold') else state(table,row['origin'])
             data = dump(row)
             size += len(data.encode())
@@ -286,6 +292,7 @@ def snapshot(home, directory):
 
 
 def apply_batch(home, stage):
+    validate, insert, mint = private_writer()
     if not stage.execute("select 1 from batch where status='new'").fetchone():
         raise ValueError('no new history')
     backup = snapshot(home,home/'conversation-importer'/'backups')
@@ -303,16 +310,16 @@ def apply_batch(home, stage):
                 origin = row.pop('origin')
                 if state(previous,origin)!='new':
                     raise ValueError('preview expired')
-                sid = new_session_id(datetime.fromtimestamp(row['started_at']),hex_len=12)
+                sid = mint(datetime.fromtimestamp(row['started_at']),hex_len=12)
                 row['id'] = sid
                 if row['title'] in titles:
                     row['title'] += ' ('+sid[-12:]+')'
                 titles.add(row['title'])
-                normalized, errors = _validate_import_payload([row])
+                normalized, errors = validate([row])
                 if errors:
                     raise ValueError('unsupported Hermes payload: '+errors[0]['error'][:80])
                 item = normalized[0]
-                _import_session_row(holder,conn,item['session'],item['messages'],sid)
+                insert(holder,conn,item['session'],item['messages'],sid)
                 provenance = dump({'imported_from':origin})
                 conn.execute('update sessions set origin_json=?,profile_name=? where id=?',(provenance,scope.name,sid))
                 check = tuple(conn.execute('select source,title,started_at,origin_json from sessions where id=?',(sid,)).fetchone())
@@ -375,7 +382,7 @@ def work(j, commit, memory):
             if not commit:
                 with closing(sqlite3.connect((HOME/'state.db').as_uri()+'?mode=ro',uri=True)) as db:
                     table = known(db)
-                counts = plan(j['path']/'upload',j['label'],stage,table)
+                counts = plan(j['path']/'upload',stage,table)
                 j.update(counts=counts,approval=secrets.token_hex(16),state='ready')
             else:
                 result = apply_batch(HOME,stage)
@@ -402,16 +409,15 @@ def batch(body: dict):
     op = body.get('action')
     with lock:
         if op=='start':
-            label = body.get('label')
             size = body.get('size')
-            if not isinstance(label,str) or not re.fullmatch('[a-z0-9][a-z0-9_-]{0,31}',label) or type(size)!=int or not 0<size<=4096*MiB:
+            if 'label' in body or type(size)!=int or not 0<size<=4096*MiB:
                 raise HTTPException(400)
             if len(jobs)>=3:
                 raise HTTPException(429)
             directory = tempfile.TemporaryDirectory(prefix='history-')
             key = secrets.token_hex(24)
             first = not jobs
-            jobs[key] = dict(dir=directory,path=Path(directory.name),label=label,size=size,offset=0,state='upload',last=time.monotonic())
+            jobs[key] = dict(dir=directory,path=Path(directory.name),size=size,offset=0,state='upload',last=time.monotonic())
             if first:
                 sweep()
             return result(dict(key=key))
@@ -438,6 +444,8 @@ def batch(body: dict):
             commit = op=='commit'
             memory = body.get('memory') is True
             if commit:
+                if HOST_VERSION!='1.1.1':
+                    raise HTTPException(409)
                 if phase!='ready' or body.get('approval')!=j['approval'] or not j['counts'].get('new') or body.get('confirm')!='IMPORT':
                     raise HTTPException(409)
                 if memory and body.get('retain')!='SEND':
@@ -456,6 +464,7 @@ def batch(body: dict):
                 if type(page)!=int or not 0<=page<=100000:
                     raise HTTPException(400)
                 info['approval'] = j['approval']
+                info['can_write'] = HOST_VERSION=='1.1.1'
                 with closing(sqlite3.connect(j['path']/'plan.sqlite')) as db:
                     rows = db.execute('select status,substr(title,1,140),json_extract(body,\'$.source\'),json_extract(body,\'$.started_at\') from batch order by rowid limit 21 offset ?', (page*20,)).fetchall()
                     info.update(rows=rows[:20],more=len(rows)>20)

@@ -58,9 +58,9 @@ class TestImport(unittest.TestCase):
             time.sleep(.02)
         self.fail('timeout')
 
-    def preview(self,label='sample'):
+    def preview(self):
         raw=fixture()
-        self.key=self.call('start',label=label,size=len(raw))['key']
+        self.key=self.call('start',size=len(raw))['key']
         self.call('chunk',409,offset=1,data='YQ==')
         self.call('chunk',offset=0,data=base64.b64encode(raw).decode())
         self.call('preview')
@@ -83,16 +83,16 @@ class TestImport(unittest.TestCase):
         self.call('discard')
         self.assertEqual(self.preview()['counts']['existing'],3)
         self.call('discard')
-        self.assertEqual(self.preview('other')['counts']['new'],3)
+        self.assertEqual(self.preview()['counts']['existing'],3)
         self.call('discard')
 
     def test_rollback(self):
         info=self.preview()
-        insert=api._import_session_row
+        insert=api.private_writer()[1]
         def fault(*args):
             insert(*args)
             raise ValueError('test failure')
-        with patch.object(api,'_import_session_row',fault):
+        with patch('persistence.sqlite.housekeeping._portability._import_session_row',fault):
             self.call('commit',confirm='IMPORT',approval=info['approval'])
             self.assertEqual(self.check()['state'],'check')
         with closing(sqlite3.connect(self.home/'state.db')) as db:
@@ -112,8 +112,9 @@ class TestImport(unittest.TestCase):
         c = dict(title='Example',create_time=1700000000,mapping={
             's':dict(parent=None,message=dict(author=dict(role='system'),content=dict(parts=['Injected']))),
             'u':dict(parent='s',message=dict(author=dict(role='user'),content=dict(parts=['Hello']),create_time=1700000001))})
-        row, = api.branches('chatgpt','sample',c,'test')
+        row, = api.branches('chatgpt','sample',c)
         self.assertEqual(row['messages'],[dict(role='user',timestamp=1700000001,content='Hello')])
+        self.assertNotIn('account',row['origin'])
         self.assertIn('Injected',row['origin']['preamble'][0][2])
         o=row['origin']
         self.assertEqual(api.state({('chatgpt',o['foreign_session_id']):'old'},o),'changed')
@@ -121,7 +122,7 @@ class TestImport(unittest.TestCase):
 
     def test_backup_failure(self):
         info=self.preview()
-        with patch.object(api,'snapshot',side_effect=OSError), patch.object(api,'_import_session_row') as insert:
+        with patch.object(api,'snapshot',side_effect=OSError), patch('persistence.sqlite.housekeeping._portability._import_session_row') as insert:
             self.call('commit',confirm='IMPORT',approval=info['approval'])
             self.assertEqual(self.check()['state'],'check')
             insert.assert_not_called()
@@ -156,3 +157,12 @@ class TestImport(unittest.TestCase):
                 self.call('discard')
             finally:
                 server.shutdown()
+    def test_unknown_host_is_preview_only(self):
+        with patch.object(api,'HOST_VERSION','99.0.0'), patch.object(api,'snapshot') as backup:
+            ready=self.preview()
+            self.assertFalse(ready['can_write'])
+            self.call('commit',409,confirm='IMPORT',approval=ready['approval'])
+            with self.assertRaises(RuntimeError):
+                api.apply_batch(self.home,None)
+            backup.assert_not_called()
+            self.call('discard')

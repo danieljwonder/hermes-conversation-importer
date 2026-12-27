@@ -6,12 +6,12 @@ Preview ChatGPT or Claude conversation exports in Hermes Desktop. The importer c
 
 Use a trusted single-user gateway on a secure connection. Keep the original ZIP and a separate backup. The plugin sends the entire ZIP to the active server, including files it does not import. Temporary copies and the session backup are private files, not separately encrypted. Do not install this on a shared or untrusted host. Review the privacy implications before importing work accounts into a personal profile.
 
-This build targets Hermes Agent 1.1.1 with the SQLite persistence assembly. It uses internal portability and transaction APIs to retain dated messages and origin metadata together. These are not stable plugin APIs. Run the synthetic tests on every new host version before enabling it. No agent-facing tools or hooks.
+This build targets Hermes Agent 1.1.1 with the SQLite persistence assembly. It uses internal portability and transaction APIs to retain dated messages and origin metadata together. These are not stable plugin APIs. Writes are gated to 1.1.1. On other versions only preview is intended, provided the plugin still loads. Test the new version against a disposable database before changing the gate. Update the Desktop and server halves together. No agent-facing tools or hooks.
 
 ## Desktop workflow
 
 1. Install the repository using Hermes Plugins on the target profile and enable the backend. For a remote connection, install the Desktop half on the client as well. If needed, put `desktop/plugin.js` in the app-level `desktop-plugins/conversation-importer/` directory. Reload Desktop plugins and enable Conversation Importer.
-2. Open **Conversation Importer**. Select an export ZIP and a short account alias. Keep the alias stable across exports. Different aliases create separate histories, not separate access controls.
+2. Open **Conversation Importer** and select an export ZIP. Each platform shares one history across accounts in the current profile. No account label is stored.
 3. **Preview archive** transfers the ZIP in chunks and checks existing origins without adding chats. Keep the tab open. The title list is paginated. Review all counts. If there are unexpected variants or missing messages, stop here.
 4. To commit, type `IMPORT` and select the button showing the new session count. Do this with the profile idle; a large batch can hold the SQLite writer for several minutes. A failed preflight backup blocks the write. Session data and message text are checked in the transaction. Interrupted? Check the database and preview again before retrying.
 5. **Clear staging** removes the temporary upload and preview. Abandoned jobs are swept periodically after an hour of inactivity while the process runs. A hard shutdown can leave temporary files behind. Backups remain under `conversation-importer/backups` in the profile home. Protect them like the profile itself. Restoring a full backup would also replace unrelated subsequent changes.
@@ -19,7 +19,7 @@ This build targets Hermes Agent 1.1.1 with the SQLite persistence assembly. It u
 ## What the counts mean
 
 - **New:** eligible paths, including alternate replies as separate sessions. Common history is repeated across branches. Duplicate titles get a suffix.
-- **Existing:** same account, origin and message fingerprint. **Changed:** known origin, different content. **Legacy:** earlier unlabelled import. None are overwritten. Incremental imports add new threads and new branch IDs, not edits to existing sessions.
+- **Existing:** same platform, origin and message fingerprint. **Changed:** known origin, different content. **Legacy:** earlier unlabelled import. None are overwritten. Incremental imports add new threads and new branch IDs, not edits to existing sessions.
 - **Review:** different copies of the same ChatGPT conversation. The importer groups matching first visible message IDs, times and content, prefers the largest graph, and holds unmatched alternate copies out of the write. The review list identifies titles, not a full diff. Resolve conflicts from the original exports before migration. Repeated records with one source ID use the largest graph, last on a tie. This is not a lossless archive merger.
 - **Empty:** no importable path. No placeholder session is written.
 

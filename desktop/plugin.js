@@ -10,7 +10,7 @@ function button(label, onClick, disabled=false, primary=false){
   return h('button',{type:'button',onClick,disabled,style:{...control,opacity:disabled?.45:1,cursor:disabled?'default':'pointer',fontWeight:550,borderColor:primary?'var(--ui-accent)':undefined}},label)
 }
 function App({ctx}){
-  const [label,setLabel]=useState(''), [file,setFile]=useState(null), [job,setJob]=useState(null)
+  const [file,setFile]=useState(null), [job,setJob]=useState(null)
   const [busy,setBusy]=useState(''), [error,setError]=useState(''), [page,setPage]=useState(0)
   const [confirm,setConfirm]=useState(''), [memory,setMemory]=useState(false), [send,setSend]=useState('')
   const key=useRef(''), alive=useRef(true), locked=useRef(false)
@@ -34,7 +34,7 @@ function App({ctx}){
     }
   }
   async function preview(){
-    key.current=(await post('start',{size:file.size,label})).key
+    key.current=(await post('start',{size:file.size})).key
     let offset=0
     while(offset<file.size){
       const bytes=new Uint8Array(await file.slice(offset,offset+393216).arrayBuffer())
@@ -60,17 +60,18 @@ function App({ctx}){
     !key.current&&!busy&&h('section',{},
       h('p',{},'Choose a ChatGPT or Claude export ZIP. Preview sends the entire archive to the connected Hermes profile, not to a model. Use a trusted, encrypted connection.'),
       h('div',{style:line},h('input',{type:'file',accept:'.zip','aria-label':'Export ZIP',onChange:e=>setFile(e.target.files[0])})),
-      h('div',{style:line},field('Account label',label,setLabel),button('Preview archive',()=>task(preview),!file||!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(label),true)),
-      h('p',{style:muted},'Use a short alias like personal or work. Reuse it for later exports of the same account. Avoid email addresses.')),
+      h('div',{style:line},button('Preview archive',()=>task(preview),!file,true)),
+      h('p',{style:muted},'All exports go into the current profile, attributed to ChatGPT or Claude.')),
     busy&&h('p',{role:'status',style:line},busy+' Keep this page open.'),
     error&&h('p',{role:'alert'},error),
     ready&&!busy&&h('section',{},
-      h('div',{style:line},h('strong',{},label),`ChatGPT ${c.chatgpt||0}  ·  Claude ${c.claude||0}  ·  Alternate branches ${c.branches||0}`),
+      h('div',{style:line},`ChatGPT ${c.chatgpt||0}  ·  Claude ${c.claude||0}  ·  Alternate branches ${c.branches||0}`),
       h('div',{style:line},...['new','existing','legacy','changed','review','empty'].map(k=>h('span',{key:k,style:control},`${c[k]||0} ${k}`))),
       h('p',{style:muted},'Only new sessions will be written. Legacy imports, changed threads and conflicting copies marked review are left out. Keep the original ZIP for files and variants.'),
       h('div',{style:line},button('Previous',()=>task(()=>read(page-1)),!page),`Page ${page+1}`,button('Next',()=>task(()=>read(page+1)),!job.more)),
       job.rows.map(([status,title,source,t],i)=>h('div',{key:i,style:{borderTop:border,padding:'8px 0',overflowWrap:'anywhere'}},h('span',{style:muted},`${status} · ${source} · ${new Date(1000*t).toLocaleDateString()}`),h('div',{},title))),
-      !!c.new&&h('div',{style:{borderTop:border,paddingTop:16}},
+      !job.can_write&&h('p',{role:'alert'},'Preview only. This Hermes version has not been verified for writing.'),
+      job.can_write&&!!c.new&&h('div',{style:{borderTop:border,paddingTop:16}},
         h('p',{},'Hermes will back up the session database before writing. Imported messages become searchable and may be sent to a model if you resume a chat.'),
         h('label',{style:line},h('input',{type:'checkbox',checked:memory,onChange:e=>{setMemory(e.target.checked);setSend('')}}),'Also submit new sessions to local Hindsight'),
         memory&&h('div',{},h('p',{},'Shares full text with the local hermes bank. Its configured providers may process it externally. This cannot be undone by restoring the session backup.'),field('Type SEND',send,setSend)),
