@@ -11,20 +11,46 @@ from pathlib import Path
 from unittest.mock import patch
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from persistence.conversation.sessions import NewSession
 from dashboard import plugin_api as api
 
 
+def node(mid,role,text,parent=None,when=None,parts=None,attachments=None):
+    message = dict(id=mid,author=dict(role=role),content=dict(parts=parts or [text]),create_time=when or 1700000000+len(text))
+    if attachments:
+        message['metadata'] = dict(attachments=attachments)
+    return dict(parent=parent,message=message)
+
+
+def archive(members):
+    output = io.BytesIO()
+    with zipfile.ZipFile(output,'w') as z:
+        for name,data in members.items():
+            z.writestr(name,data if isinstance(data,(bytes,str)) else json.dumps(data))
+    return output.getvalue()
+
+
 def fixture():
-    def node(mid,role,text,parent=None):
-        return dict(parent=parent,message=dict(id=mid,author=dict(role=role),content=dict(parts=[text]),create_time=1700000000+len(text)))
     graph = {'a':node('a','user','Test'), 'b':node('b','assistant','Reply','a'), 'c':node('c','assistant','Alternate','a')}
     chat = dict(id='one',mapping=graph,current_node='b',create_time=1700000000,title='Example')
     claude = dict(uuid='two',name='Example',created_at='2024-01-01T00:00:00Z',chat_messages=[
         dict(uuid='first',sender='human',text='Another test',created_at='2024-01-01T00:00:00Z')])
-    output = io.BytesIO()
-    with zipfile.ZipFile(output,'w') as z:
-        z.writestr('conversations-000.json',json.dumps([chat,chat,{**chat,'id':'copy'},claude]))
-    return output.getvalue()
+    return archive({'conversations-000.json':[chat,chat,{**chat,'id':'copy'},claude]})
+
+
+PNG = b'\x89PNG\r\n\x1a\n'+b'synthetic image bytes'
+
+
+def with_files():
+    """Two copies of one conversation. The second differs only by a message that is an image with no text."""
+    image = dict(content_type='image_asset_pointer',asset_pointer='sediment://file_abc123')
+    graph = {'a':node('a','user','Look',parts=['Look',image],attachments=[dict(id='file_abc123',name='../photo.png'),dict(id='file_gone999',name='lost.pdf')]),
+             'b':node('b','assistant','Seen','a')}
+    words = {**graph,'y':node('y','user','Thanks','b',when=1700000400)}
+    picture = {**graph,'x':node('x','user','',parent='b',when=1700000500,parts=[dict(content_type='image_asset_pointer',asset_pointer='sediment://file_only777')])}
+    return archive({'conversations.json':[dict(id='pics',mapping=words,current_node='y',create_time=1700000000,title='Pictures'),
+                                           dict(id='pics-later',mapping=picture,current_node='x',create_time=1700000000,title='Pictures')],
+                    'file_abc123.dat':PNG,'file_only777.dat':b'\xff\xd8\xffsynthetic','file_unused000.dat':b'unused'})
 
 
 class TestImport(unittest.TestCase):
@@ -36,12 +62,19 @@ class TestImport(unittest.TestCase):
             p = patch.object(api,key,value)
             p.start()
             self.addCleanup(p.stop)
-        with api.open_persistence(api.profile_scope(home=self.home),eager=True):
+        with self.store():
             pass
         app = FastAPI()
         app.include_router(api.router)
         self.client = TestClient(app)
         self.key = ''
+
+    def store(self):
+        return api.open_persistence(api.profile_scope(home=self.home),eager=True)
+
+    def rows(self,query='select id,source,title,started_at,origin_json from sessions order by id'):
+        with closing(sqlite3.connect(self.home/'state.db')) as db:
+            return db.execute(query).fetchall()
 
     def call(self,action,code=200,**args):
         r=self.client.post('/batch',json=dict(key=self.key,action=action,**args))
@@ -58,13 +91,24 @@ class TestImport(unittest.TestCase):
             time.sleep(.02)
         self.fail('timeout')
 
-    def preview(self):
-        raw=fixture()
+    def preview(self,raw=None):
+        raw=raw or fixture()
         self.key=self.call('start',size=len(raw))['key']
         self.call('chunk',409,offset=1,data='YQ==')
         self.call('chunk',offset=0,data=base64.b64encode(raw).decode())
         self.call('preview')
         return self.check()
+
+    def commit(self,info,**args):
+        self.call('commit',confirm='IMPORT',approval=info['approval'],**args)
+        return self.check()
+
+    def planned(self,raw,found=({},{})):
+        stage = sqlite3.connect(':memory:')
+        self.addCleanup(stage.close)
+        path = self.home/'planned.zip'
+        path.write_bytes(raw)
+        return stage, api.plan(path,stage,found)
 
     def test_flow(self):
         ready=self.preview()
@@ -73,35 +117,130 @@ class TestImport(unittest.TestCase):
         self.call('commit',409,confirm='IMPORT',approval='wrong')
         self.call('commit',409,confirm='IMPORT',approval=ready['approval'],memory=True)
         with patch.object(api,'retain',side_effect=AssertionError) as memory:
-            self.call('commit',confirm='IMPORT',approval=ready['approval'])
-            done=self.check()
+            done=self.commit(ready)
             memory.assert_not_called()
         self.assertEqual(done['result']['added'],3)
         db=self.home/'conversation-importer'/'backups'/done['result']['backup']
         with closing(sqlite3.connect(db)) as backup:
             self.assertEqual(backup.execute('select count(*) from sessions').fetchone()[0],0)
+        saved=self.rows()
+        self.assertEqual({r[1] for r in saved},{'chatgpt','claude'})
+        self.assertTrue(all(api.OWN_ID.fullmatch(r[0]) for r in saved))
+        self.assertEqual(sorted(r[3] for r in saved),[1700000000,1700000000,1704067200])
+        self.assertEqual(self.rows("select role,timestamp,content from messages m join sessions s on s.id=m.session_id where s.title='Example [branch 1]' order by m.id"),
+                         [('user',1700000004,'Test'),('assistant',1700000009,'Alternate')])
+        notes=list(api.manifest(self.home))
+        self.assertEqual({n['session'] for n in notes},{r[0] for r in saved})
+        self.assertEqual({(n['tool'],n['original_id']) for n in notes},{('chatgpt','copy'),('chatgpt','copy:branch:c'),('claude','two')})
+        self.assertFalse(api.manifest_file(self.home).stat().st_mode & 0o077)
         self.call('discard')
-        self.assertEqual(self.preview()['counts']['existing'],3)
+        for _ in range(2):
+            again=self.preview()
+            self.assertEqual((again['counts']['existing'],again['counts'].get('new')),(3,None))
+            self.call('commit',409,confirm='IMPORT',approval=again['approval'])
+            self.call('discard')
+
+    def test_lost_manifest(self):
+        self.commit(self.preview())
+        self.call('discard')
+        api.manifest_file(self.home).unlink()
+        again=self.preview()
+        self.assertEqual((again['counts']['unrecorded'],again['counts'].get('new')),(3,None))
+        with patch.object(api,'snapshot',side_effect=AssertionError):
+            done=self.commit(again)
+        self.assertEqual((done['result']['added'],done['result']['recorded']),(0,3))
+        self.assertEqual(len(self.rows()),3)
         self.call('discard')
         self.assertEqual(self.preview()['counts']['existing'],3)
         self.call('discard')
 
-    def test_rollback(self):
+    def test_existing_origin_and_titles(self):
+        stage,_ = self.planned(fixture())
+        origins=[json.loads(b)['origin'] for b, in stage.execute('select body from batch')]
+        main=next(o for o in origins if o['original_id']=='copy')
+        with self.store() as store:
+            store.sessions.create(NewSession(session_id='20240101_000000_abcdef012345',source='chatgpt',origin={'imported_from':main}))
+            store.sessions.create(NewSession(session_id='20240101_000001_abcdef012345',source='desktop'))
+            store.sessions.set_title('20240101_000001_abcdef012345','Example')
+        ready=self.preview()
+        self.assertEqual((ready['counts']['existing'],ready['counts']['new']),(1,2))
+        done=self.commit(ready)
+        self.assertEqual((done['result']['added'],done['result']['refused']),(2,0))
+        titles=[r[2] for r in self.rows() if r[2]]
+        self.assertEqual(len(titles),len(set(titles)))
+        self.assertIn('Example',titles)
+        self.assertTrue(any(t.startswith('Example (') for t in titles))
+        self.assertEqual({n['title'] for n in api.manifest(self.home)},{'Example','Example [branch 1]'})
+        self.call('discard')
+        self.assertEqual(self.preview()['counts']['existing'],3)
+        self.call('discard')
+
+    def test_long_title(self):
+        chat = dict(id='long',create_time=1700000000,title='T'*300,mapping={'a':node('a','user','Test')})
+        stage,_ = self.planned(archive({'conversations.json':[chat]}))
+        self.assertEqual(api.apply_batch(self.home,stage)['added'],1)
+        self.assertEqual(len(self.rows()[0][2]),api.MAX_TITLE_LENGTH)
+        self.assertEqual(next(api.manifest(self.home))['title'],'T'*300)
+
+    def test_limits(self):
+        with patch.object(api,'IMPORT_MAX_SESSION_BYTES',256*1024+100):
+            ready=self.preview()
+        self.assertEqual(ready['counts']['oversized'],3)
+        self.call('commit',409,confirm='IMPORT',approval=ready['approval'])
+        self.call('discard')
+        with patch.object(api,'IMPORT_MAX_TOTAL_MESSAGES',2):
+            self.assertEqual(self.commit(self.preview())['result']['added'],3)
+        self.call('discard')
+
+    def test_refused_session_does_not_block_others(self):
+        ready=self.preview()
+        real=api.open_persistence
+        class Maintenance:
+            def __init__(self,inner):
+                self.inner=inner
+            def import_sessions(self,sessions):
+                if any(s['source']=='claude' for s in sessions):
+                    raise RuntimeError('refused')
+                return self.inner.import_sessions(sessions)
+        class Store:
+            def __init__(self,inner):
+                self.inner=inner
+                self.maintenance=Maintenance(inner.maintenance)
+            def __getattr__(self,name):
+                return getattr(self.inner,name)
+            def __enter__(self):
+                self.inner.__enter__()
+                return self
+            def __exit__(self,*args):
+                return self.inner.__exit__(*args)
+        with patch.object(api,'open_persistence',lambda *a,**k:Store(real(*a,**k))):
+            done=self.commit(ready)
+        self.assertEqual((done['result']['added'],done['result']['refused']),(2,1))
+        self.assertEqual({r[1] for r in self.rows()},{'chatgpt'})
+        self.call('discard')
+        again=self.preview()
+        self.assertEqual((again['counts']['existing'],again['counts']['new']),(2,1))
+        self.call('discard')
+
+    def test_backup_failure(self):
         info=self.preview()
-        insert=api.private_writer()[1]
-        def fault(*args):
-            insert(*args)
-            raise ValueError('test failure')
-        with patch('persistence.sqlite.housekeeping._portability._import_session_row',fault):
-            self.call('commit',confirm='IMPORT',approval=info['approval'])
-            self.assertEqual(self.check()['state'],'check')
-        with closing(sqlite3.connect(self.home/'state.db')) as db:
-            self.assertEqual(db.execute('select count(*) from sessions').fetchone()[0],0)
+        with patch.object(api,'snapshot',side_effect=OSError):
+            self.assertEqual(self.commit(info)['state'],'check')
+        self.assertEqual(self.rows(),[])
+        self.assertEqual(list(api.manifest(self.home)),[])
+        self.call('discard')
+
+    def test_manifest_failure_is_reported(self):
+        info=self.preview()
+        with patch.object(api,'record',side_effect=OSError):
+            self.assertEqual(self.commit(info)['state'],'check')
+        self.call('discard')
+        self.assertEqual(self.preview()['counts']['unrecorded'],len(self.rows()))
         self.call('discard')
 
     def test_reject(self):
         with patch.object(api,'get_hermes_home',lambda:self.home/'elsewhere'):
-            self.call('start',403,size=10,label='sample')
+            self.call('start',403,size=10)
         self.call('start',400,size=1,label='../invalid')
         with zipfile.ZipFile(self.home/'bad.zip','w') as z:
             z.writestr('../conversations.json','[]')
@@ -117,16 +256,11 @@ class TestImport(unittest.TestCase):
         self.assertNotIn('account',row['origin'])
         self.assertIn('Injected',row['origin']['preamble'][0][2])
         o=row['origin']
-        self.assertEqual(api.state({('chatgpt',o['foreign_session_id']):'old'},o),'changed')
-        self.assertEqual(api.state({('chatgpt','sample'):None},o),'legacy')
-
-    def test_backup_failure(self):
-        info=self.preview()
-        with patch.object(api,'snapshot',side_effect=OSError), patch('persistence.sqlite.housekeeping._portability._import_session_row') as insert:
-            self.call('commit',confirm='IMPORT',approval=info['approval'])
-            self.assertEqual(self.check()['state'],'check')
-            insert.assert_not_called()
-        self.call('discard')
+        self.assertEqual(api.state(({('chatgpt',o['foreign_session_id']):dict(fingerprint='old',session='x')},{}),o),'changed')
+        self.assertEqual(api.state(({('chatgpt','sample'):dict(fingerprint=None,session='x')},{}),o),'legacy')
+        self.assertEqual(api.state(({},{('chatgpt',api.suffix(o)):'x'}),o),'unrecorded')
+        self.assertEqual(api.session_id(o,1700000000),'20231114_221320_'+api.suffix(o))
+        self.assertEqual(api.session_id(o,1700000000)[-24:],api.session_id(o,5)[-24:])
 
     def test_local_receipt(self):
         from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -157,12 +291,125 @@ class TestImport(unittest.TestCase):
                 self.call('discard')
             finally:
                 server.shutdown()
-    def test_unknown_host_is_preview_only(self):
-        with patch.object(api,'HOST_VERSION','99.0.0'), patch.object(api,'snapshot') as backup:
-            ready=self.preview()
-            self.assertFalse(ready['can_write'])
-            self.call('commit',409,confirm='IMPORT',approval=ready['approval'])
-            with self.assertRaises(RuntimeError):
-                api.apply_batch(self.home,None)
-            backup.assert_not_called()
-            self.call('discard')
+
+    def test_cloud_tasks_and_group_chats(self):
+        task = dict(id='sample-task', title='Example', turns=[
+            dict(id='a',role='user',input_items=[dict(role='user',content=[dict(text='Test')])]),
+            dict(id='b',role='assistant',previous_turn_id='a',output_items=[dict(output_diff={'diff':'sample patch'})])])
+        raw = archive({'codex.json':[task],'group_chats.json':{'chats':[{},{}]}})
+        stage,_ = self.planned(raw)
+        self.assertEqual(list(api.memory_items(stage)),[])
+        ready = self.preview(raw)
+        self.assertEqual((ready['counts']['new'],ready['counts']['undated'],ready['counts']['group_chats']),(1,1,2))
+        self.assertEqual(self.commit(ready)['result']['added'],1)
+        self.call('discard')
+        (sid,source,title,_,origin), = self.rows()
+        self.assertEqual((source,title,origin),('codex-cloud','[Undated] Example',None))
+        self.assertIn('sample patch',self.rows('select content from messages order by id desc')[0][0])
+        time.sleep(1.1)
+        self.assertEqual(self.preview(raw)['counts']['existing'],1)
+        self.call('discard')
+
+    def test_dated_divergence(self):
+        def chat(cid,answer):
+            return dict(id=cid,create_time=1700000000,mapping={
+                'shared':node('shared','user','Shared question',when=1700000000),
+                cid:node(cid,'assistant',answer,'shared',when=1700090000)})
+        stage,counts = self.planned(archive({'conversations.json':[chat('a','Alpha'),chat('b','Beta'),chat('c','Alpha')]}))
+        self.assertEqual((counts['new'],counts['branches'],counts['duplicate']),(2,1,1))
+        docs = list(api.memory_items(stage))
+        self.assertEqual(len(docs),3)
+        text = ''.join(d['content'] for d in docs)
+        self.assertEqual(text.count('Shared question'),1)
+        self.assertIn('Beta',text)
+        self.assertEqual(len({d['timestamp'][:10] for d in docs}),2)
+        self.assertEqual(api.apply_batch(self.home,stage)['added'],2)
+
+    def test_files_are_optional(self):
+        raw = with_files()
+        ready = self.preview(raw)
+        c = ready['counts']
+        self.assertEqual((c['new'],c.get('duplicate'),c['files'],c['files_present'],c['files_missing'],c['files_unreferenced']),(2,None,3,2,1,1))
+        done = self.commit(ready)
+        self.assertEqual((done['result']['added'],done['result']['files']),(2,0))
+        self.assertFalse((self.home/'attachments').exists() or (self.home/'images').exists())
+        before = self.rows('select content from messages order by id')
+        self.assertFalse(any('@image:' in t or 'MEDIA:' in t for t, in before))
+        self.call('discard')
+        again = self.preview(raw)
+        self.assertEqual(again['counts']['existing'],2)
+        stamps = self.rows('select session_id,role,timestamp from messages order by session_id,timestamp')
+        done = self.commit(again,files=True)
+        r = done['result']
+        self.assertEqual((r['added'],r['files'],r['files_missing'],r['attached'],r['unattached']),(0,3,1,3,0))
+        self.assertTrue(r['backup'])
+        after = self.rows('select content from messages order by id')
+        self.assertEqual([a.split('\n@image:')[0] for a, in after],[b for b, in before])
+        self.assertEqual(sum(a.count('\n@image:') for a, in after),3)
+        self.assertEqual(self.rows('select session_id,role,timestamp from messages order by session_id,timestamp'),stamps)
+        notes = [n for n in api.manifest(self.home) if n['kind']=='files']
+        self.assertEqual(sorted(len(n['files']) for n in notes),[1,2])
+        self.call('discard')
+        done = self.commit(self.preview(raw),files=True)
+        self.assertEqual((done['result']['files'],done['result']['attached'],done['result']['unattached']),(0,0,0))
+        self.assertEqual(self.rows('select content from messages order by id'),after)
+        self.call('discard')
+        self.assertEqual(self.preview(raw)['counts']['existing'],2)
+        self.call('discard')
+
+    def test_files_on_replies_and_continued_sessions(self):
+        picture = dict(content_type='image_asset_pointer',asset_pointer='file-service://file-made111')
+        def chat(cid):
+            return dict(id=cid,create_time=1700000000,title=cid,mapping={
+                'a'+cid:node('a'+cid,'user','Draw '+cid,when=1700000000,attachments=[dict(id='file-doc222',name='brief.pdf')]),
+                'b'+cid:node('b'+cid,'assistant','Here',parent='a'+cid,when=1700000100,parts=['Here',picture])})
+        raw = archive({'conversations.json':[chat('one'),chat('two')],'file-made111-image.png':PNG,'file-doc222-brief.pdf':b'%PDF-1.4 synthetic'})
+        self.commit(self.preview(raw))
+        self.call('discard')
+        ids = {title:sid for sid,_,title,_,_ in self.rows()}
+        with self.store() as store:
+            store.sessions.reopen(ids['two'])
+            store.messages.append(ids['two'],api.NewMessage(role='user',content='A later question',timestamp=1800000000))
+        r = self.commit(self.preview(raw),files=True)['result']
+        self.assertEqual((r['added'],r['files'],r['attached'],r['unattached']),(0,4,3,1))
+        text = lambda title: [c for c, in self.rows("select content from messages m join sessions s on s.id=m.session_id where s.title='%s' order by m.timestamp"%title)]
+        pdf = next(p for p in (self.home/'attachments').rglob('*') if p.is_file())
+        png = next(p for p in (self.home/'images').rglob('*') if p.is_file())
+        self.assertEqual((pdf.name,png.name),('brief.pdf','file-made111.png'))
+        self.assertEqual(text('one')[0].split('\n')[-1],'MEDIA:'+str(pdf))
+        self.assertEqual(text('one')[1].split('\n')[-1],'MEDIA:'+str(png))
+        self.assertEqual(text('two')[0].split('\n')[-1],'MEDIA:'+str(pdf))
+        self.assertNotIn('MEDIA:',text('two')[1])
+        self.assertEqual(text('two')[2],'A later question')
+        self.assertEqual(self.rows("select m.role,m.timestamp from messages m join sessions s on s.id=m.session_id where s.title='one' order by m.timestamp"),
+                         [('user',1700000000),('assistant',1700000100)])
+        self.call('discard')
+
+    def test_files_with_new_sessions(self):
+        done = self.commit(self.preview(with_files()),files=True)
+        self.assertEqual((done['result']['added'],done['result']['files'],done['result']['files_missing']),(2,3,1))
+        root = self.home/'images'/'conversation-importer'
+        stored = sorted(p for p in root.rglob('*') if p.is_file())
+        self.assertEqual(sorted(p.name for p in stored),['file_only777.jpg','photo.png'])
+        photo = next(p for p in stored if p.name=='photo.png')
+        self.assertEqual(photo.read_bytes(),PNG)
+        self.assertFalse(photo.stat().st_mode & 0o077)
+        self.assertTrue(all(p.resolve().is_relative_to(root) for p in stored))
+        self.assertEqual([p for p in (self.home/'attachments').rglob('*') if p.is_file()],[])
+        texts = [t for t, in self.rows("select content from messages where role='user' order by id")]
+        self.assertEqual(sum(t.endswith('\n@image:'+str(photo)) for t in texts),2)
+        self.assertEqual(sum(t.endswith('file_only777.jpg') and '\n@image:' in t for t in texts),1)
+        recorded = {f['id']:f for n in api.manifest(self.home) for f in n.get('files') or []}
+        self.assertEqual(set(recorded),{'file_abc123','file_only777'})
+        self.assertEqual(recorded['file_abc123']['size'],len(PNG))
+        self.call('discard')
+    def test_file_kinds_and_references(self):
+        self.assertEqual(api.safe_name('../../notes.pdf','k',b'%PDF-1.7'),('notes.pdf',False))
+        self.assertEqual(api.safe_name('shot.dat','k',PNG),('shot.dat.png',True))
+        self.assertEqual(api.safe_name('fake.png','k',b'#!/bin/sh'),('fake.png.bin',False))
+        self.assertEqual(api.safe_name(None,'file_x',b'RIFF0000WAVE'),('file_x.wav',False))
+        self.assertEqual(api.safe_name('.hidden`"name.jpeg','k',b'\xff\xd8\xff'),('hidden__name.jpeg',True))
+        picture = dict(path='/data/images/a b.png',picture=True)
+        self.assertEqual(api.reference(picture,'user'),'@image:`/data/images/a b.png`')
+        self.assertEqual(api.reference(picture,'assistant'),'MEDIA:/data/images/a b.png')
+        self.assertEqual(api.reference(dict(path='/data/attachments/n.pdf',picture=False),'user'),'MEDIA:/data/attachments/n.pdf')

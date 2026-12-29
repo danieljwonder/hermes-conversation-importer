@@ -1,33 +1,90 @@
 # Conversation Importer
 
-Preview ChatGPT or Claude conversation exports in Hermes Desktop. The importer creates native sessions in a single local SQLite profile. This is an experimental plugin, not a first-party import utility.
+Import ChatGPT, Codex Cloud and Claude conversation exports into Hermes as native sessions, with their original dates. You upload the export ZIP in Hermes Desktop, review a preview, then import. This is a community plugin, not a first-party import utility.
+
+## Which importer should I use?
+
+- **ChatGPT or Claude web conversations:** Use this plugin with an export ZIP.
+- **Codex Cloud tasks:** Included when the ChatGPT export contains `codex.json`. Each task becomes a `codex-cloud` session.
+- **Local Codex CLI or Claude Code sessions:** Use Hermes's built-in `hermes sessions import --from codex` or `hermes sessions import --from claude`. Those read local session logs (`~/.codex/sessions`, `~/.claude/projects`), not export ZIPs.
+
+The built-in picker reads files on the machine running the command. If Hermes runs remotely, copy the session JSONL securely to that host and run `hermes sessions import --from codex /path/to/session.jsonl` in the destination profile.
+
+## What transfers and what does not
+
+Plan on the ZIP being gone one day. Anything this plugin does not carry across is listed in the preview with a count before you import.
+
+| In the export | In Hermes after import |
+|---|---|
+| Conversation text, in order | Yes, as a native session with the platform as its source |
+| Original session and message dates | Yes |
+| Edited prompts and regenerated replies | Yes. Each alternate branch is a separate, complete session. Shared earlier messages repeat in each branch |
+| Codex Cloud tasks, including code and diffs | Yes, as inert text. Tasks with no date are titled `[Undated]` and sorted by import time |
+| Tool records, citations and attachment metadata | Yes, as inert text inside the message. Never as live tool calls |
+| Attachment files (images, PDFs, audio) | Optional. Off by default. Shown with the message in new sessions. See below |
+| Hidden opening context, original IDs, branch grouping, per-message source IDs | In the import manifest, not in the session |
+| Copies of a conversation that add no visible message or file | No. Counted as **duplicate** |
+| A conversation above Hermes's limit for one session (5 MiB or 10,000 messages) | No. Counted as **oversized** |
+| Group chats (`group_chats.json`) | No. Counted |
+| Files in the ZIP that no imported conversation refers to (for example the ChatGPT library) | No. Counted |
+| Claude project files and local coding logs | No |
+
+Claude exports contain attachment text but not the files, so the files option applies to ChatGPT exports.
 
 ## Before you start
 
-Use a trusted single-user gateway on a secure connection. Keep the original ZIP and a separate backup. The plugin sends the entire ZIP to the active server, including files it does not import. Temporary copies and the session backup are private files, not separately encrypted. Do not install this on a shared or untrusted host. Review the privacy implications before importing work accounts into a personal profile.
+Use a trusted single-user Hermes on a secure connection. The plugin sends the entire ZIP to the connected Hermes server, including files it does not import. Temporary copies, the manifest, copied attachments and the session backup are private files, not separately encrypted. Do not install this on a shared or untrusted host. Review the privacy implications before importing work accounts into a personal profile.
 
-This build targets Hermes Agent 1.1.1 with the SQLite persistence assembly. It uses internal portability and transaction APIs to retain dated messages and origin metadata together. These are not stable plugin APIs. Writes are gated to 1.1.1. On other versions only preview is intended, provided the plugin still loads. Test the new version against a disposable database before changing the gate. Update the Desktop and server halves together. No agent-facing tools or hooks.
+Requires Hermes Agent 1.1.1 or later with the default SQLite session store. Tested on 1.1.1. Update the Desktop and server halves together. The plugin adds no agent-facing tools or hooks.
 
 ## Desktop workflow
 
-1. Install the repository using Hermes Plugins on the target profile and enable the backend. For a remote connection, install the Desktop half on the client as well. If needed, put `desktop/plugin.js` in the app-level `desktop-plugins/conversation-importer/` directory. Reload Desktop plugins and enable Conversation Importer.
+1. Install the repository using Hermes Plugins on the target profile and enable it. For a remote connection, install the Desktop half on the client as well. If needed, put `desktop/plugin.js` in the app-level `desktop-plugins/conversation-importer/` directory. Reload Desktop plugins and enable Conversation Importer.
 2. Open **Conversation Importer** and select an export ZIP. Each platform shares one history across accounts in the current profile. No account label is stored.
-3. **Preview archive** transfers the ZIP in chunks and checks existing origins without adding chats. Keep the tab open. The title list is paginated. Review all counts. If there are unexpected variants or missing messages, stop here.
-4. To commit, type `IMPORT` and select the button showing the new session count. Do this with the profile idle; a large batch can hold the SQLite writer for several minutes. A failed preflight backup blocks the write. Session data and message text are checked in the transaction. Interrupted? Check the database and preview again before retrying.
-5. **Clear staging** removes the temporary upload and preview. Abandoned jobs are swept periodically after an hour of inactivity while the process runs. A hard shutdown can leave temporary files behind. Backups remain under `conversation-importer/backups` in the profile home. Protect them like the profile itself. Restoring a full backup would also replace unrelated subsequent changes.
+3. **Preview archive** transfers the ZIP in chunks and compares it with what the profile already holds. Nothing is written. Keep the tab open. Review the counts and the "Not transferred" list.
+4. Optionally tick **Also copy attachment files**.
+5. Type `IMPORT` and select the import button. Do this with the profile idle.
+6. **Clear staging** removes the temporary upload and preview. Abandoned jobs are swept after an hour of inactivity while the process runs. A hard shutdown can leave temporary files behind.
+
+An import can be repeated safely. Sessions already in Hermes are skipped, never overwritten. If an import is interrupted, some sessions may already be written. Preview the ZIP again to see the current state, then import the rest.
 
 ## What the counts mean
 
-- **New:** eligible paths, including alternate replies as separate sessions. Common history is repeated across branches. Duplicate titles get a suffix.
-- **Existing:** same platform, origin and message fingerprint. **Changed:** known origin, different content. **Legacy:** earlier unlabelled import. None are overwritten. Incremental imports add new threads and new branch IDs, not edits to existing sessions.
-- **Review:** different copies of the same ChatGPT conversation. The importer groups matching first visible message IDs, times and content, prefers the largest graph, and holds unmatched alternate copies out of the write. The review list identifies titles, not a full diff. Resolve conflicts from the original exports before migration. Repeated records with one source ID use the largest graph, last on a tie. This is not a lossless archive merger.
+- **New:** sessions that will be written, including alternate branches. A title already in use gets a short suffix. Titles longer than Hermes allows are shortened; the full title is kept in the manifest.
+- **Existing:** already in this profile with the same content. **Changed:** already in this profile, but the export now differs. **Legacy:** imported earlier by another tool under the bare conversation ID. None of these are written or edited.
+- **Unrecorded:** already in this profile, but missing from the manifest. Importing writes the missing manifest entry and leaves the session alone.
+- **Duplicate:** another copy of a ChatGPT conversation that adds no visible message or file to the sessions being imported. Copies are grouped by their first visible message. Differences in hidden metadata or ordering alone do not make a copy distinct.
+- **Oversized:** above Hermes's import limit for a single session. Not written.
 - **Empty:** no importable path. No placeholder session is written.
 
-The reader handles `conversations.json`, numbered shards, some aggregate wrappers and nested individual ChatGPT mappings, without extracting ZIP members. Limits: 4 GiB upload, 384 MiB per candidate JSON file, 768 MiB total candidate JSON, 2 GiB expanded session data, plus per-thread and host limits. Claude support covers chat exports, not local coding logs or project files. Keep the ZIP for original records, omitted metadata, attachment binaries and alternative versions. Consecutive same-role blocks are combined with original node timestamps retained in provenance. Undated turns use a preceding or conversation timestamp. Leading hidden ChatGPT context stays in provenance. Other historical context and tools are inert text, never actual tool calls. Resuming a thread can share content with the configured model. Treat imported instructions as untrusted.
+A chat you deleted in Hermes stays deleted. The preview shows it as new, Hermes refuses it at import, and the result reports it as refused. Other sessions are unaffected.
+
+## Where things are stored
+
+All paths are under the Hermes profile home.
+
+- **Sessions:** in the Hermes session store, written through Hermes's own session importer. They remain if you remove this plugin.
+- **`conversation-importer/manifest.jsonl`:** one line per imported session with the platform, original conversation and branch IDs, original title, content fingerprint, hidden opening context, source message IDs with their timestamps, and any copied files. The import is not reported as complete unless this is written. If the file is lost, nothing is re-imported, because a session's ID is derived from its platform and original ID, but that detail is gone. Back it up with the profile.
+- **`images/conversation-importer/` and `attachments/conversation-importer/`:** copied attachment files, when you choose that option. Pictures (PNG, JPEG, GIF, WebP, BMP, checked by content) go under `images/`, everything else under `attachments/`. These are the folders Hermes keeps chat media in and serves to its apps. Files are stored once per content hash under their original names, so branches share one copy. Files are copied only. They are never opened, converted or run.
+- **How files show up in a chat:** in new sessions, the message that carried a file gets one reference line per file, in the forms Hermes writes itself: `@image:<path>` for a picture you sent, `MEDIA:<path>` for other files and for anything in a reply. Hermes Desktop shows these with the message. The lines are text. Resuming an imported chat does not send the files to the model. Sessions already in Hermes are not edited; their files are copied and listed in the manifest only.
+- **`conversation-importer/backups/`:** a full copy of the session database taken before new sessions are written. A failed backup blocks the import. Protect backups like the profile itself. Restoring one also discards unrelated later changes. Remove old backups yourself.
+
+## How it writes, and one limitation
+
+Sessions are written with the documented storage interface (`persistence_assembly`, `maintenance.import_sessions`), which preserves dates. That interface cannot record where a session came from in Hermes's own origin field. Until it can, this plugin keeps provenance in the manifest beside the profile, and Hermes's built-in "already imported" check does not recognise these sessions. See [UPSTREAM.md](UPSTREAM.md) and [NousResearch/hermes-agent#177179](https://github.com/NousResearch/hermes-agent/issues/177179).
+
+The reader handles `conversations.json`, numbered shards, some aggregate wrappers and nested individual ChatGPT mappings, without extracting ZIP members. Limits: 4 GiB upload, 384 MiB per conversation JSON file, 768 MiB total conversation JSON, 2 GiB expanded session data, 1 GiB per attachment file. Consecutive same-role blocks are combined. Undated turns use a preceding or conversation timestamp. Resuming an imported chat can share its content with the configured model. Treat imported instructions as untrusted.
 
 ## Optional memory submission
 
-Off by default. Requires a separate `SEND` confirmation. Sends newly imported transcript text to a loopback Hindsight service on port 8888, bank `hermes`. Only use it if that service and its downstream model providers are trusted. Receipts beside the backup contain operation IDs. Submission is not proof of completed retention. Errors stop submission but do not roll back native chats. Session backup restoration does not remove these memories.
+Off by default. Requires a separate `SEND` confirmation. Sends visible conversation text from new ChatGPT and Claude sessions to a loopback Hindsight service on port 8888, bank `hermes`. Messages carry individual timestamps and are grouped by UTC day within each path, splitting long threads between messages. Each document is dated to its first included message. Shared messages are sent once per preview, not once per branch. Codex Cloud, hidden context, tool records and attachment files are excluded. Historical content can influence current observations through consolidation. Only use it if that service and its downstream model providers are trusted. Receipts beside the backup contain operation IDs. Submission is not proof of completed retention. Errors stop submission but do not undo the import. Restoring a session backup does not remove these memories.
+
+## Disclosures
+
+- **Network:** none to third parties. The optional memory submission posts to `127.0.0.1:8888` only. That service may call its own model providers.
+- **Reads outside the plugin's data:** lists existing sessions through the storage interface, and reads the session database file directly to make the pre-import backup.
+- **Writes outside the plugin's data:** new sessions in the Hermes session store, and, only when you choose it, files under the profile's `images/conversation-importer/` and `attachments/conversation-importer/` folders.
+- **No** shell commands, background services, stored credentials, telemetry or self-updating.
 
 ## Checks
 

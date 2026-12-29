@@ -1,22 +1,36 @@
-# Upstream proposal
+# Upstream note: recording origin for dated imports
 
-Feature request: [Let plugins preserve original timestamps when importing foreign sessions](https://github.com/NousResearch/hermes-agent/issues/177179). This request is separate from any plugin catalog submission.
+Feature request: [NousResearch/hermes-agent#177179](https://github.com/NousResearch/hermes-agent/issues/177179). This request is separate from any plugin catalog submission.
 
-## Support dated, idempotent imports through a documented plugin interface
+## What works today
 
-The foreign history writer in `persistence/sqlite/housekeeping/_portability.py` takes role and content per turn. It records foreign origin and prevents duplicate adoption, but cannot represent original turn dates. The general session importer accepts timestamps but does not expose the same origin-based adoption contract. Can Hermes expose both behaviours together to plugins without requiring a private SQLite writer?
+This plugin writes through the documented storage interface, `maintenance.import_sessions`. It preserves session start and end times and per-message timestamps, and it skips a session whose ID already exists. The plugin derives each session ID from the platform and the original conversation or branch ID, so repeating an import adds nothing.
 
-Example: import a thread started on 2023-12-31 at 23:59 UTC with a reply on 2024-01-01 at 00:01 UTC. The messages should remain on their respective days. Replaying the same source and foreign ID should return the existing session. Two unrelated conversations with the same title should both survive.
+## What is missing
 
-Proposed scope:
+Hermes has two import paths, and neither does both jobs:
 
-- Keep provider-specific parsing and archive handling outside core. Expose a documented, profile-scoped import operation with optional session start/end and turn timestamps. Retain current defaults when omitted.
-- Record source, stable foreign ID and bounded, inert provenance. Support looking up existing origins for preview without raw database reads. Do not activate imported system instructions or tools.
-- Validate before writing. Keep title collision handling, search indexing, deletion protections, duplicate detection and transaction ownership in core. Return per-session outcomes. Specify batch limits and failure semantics.
-- Preserve compatibility for existing foreign import callers. Test timestamp boundaries, duplicate submissions, invalid payload rollback and isolation across profiles.
+| | `import_sessions` | `import_foreign_history` |
+|---|---|---|
+| Original timestamps | Yes | No, uses import time |
+| Records origin (`origin_json.imported_from`) | No | Yes |
+| Recognised by `find_foreign_import` | No | Yes |
 
-## Reader and writer transition
+Because `import_sessions` cannot record origin:
 
-The experimental build uses a version-gated writer that relies on internal Hermes APIs. Once a supported release is available, verify its contract against disposable profiles. Include a profile seeded with previous imports, a fresh profile, and a repeat pass. Compare timestamps, titles, source, branch identities, search hits, backup integrity and failure behaviour. Existing chats must not require re-import. If supported provenance is narrower, define how to preserve the remaining metadata before switching.
+- Provenance (original IDs, branch grouping, fingerprint, hidden opening context) lives in a plugin-owned manifest beside the profile. It does not travel with a session that is exported or moved to another profile.
+- Hermes's own duplicate check does not recognise these sessions. A second importer using `import_foreign_history` for the same conversation would create a duplicate.
+- The plugin cannot tell that a session was deleted in Hermes until the import is refused.
 
-Before a catalog submission, remove private API imports, direct storage access and fallback writes. Declare a tested minimum Hermes version. Validate a clean checkout, test actual Desktop installation and review privacy disclosures. Do not require a separate history viewer.
+## Request
+
+Either of these would remove the manifest:
+
+- Let `import_sessions` accept an origin for each session and store it as `origin_json`, with the same lookup `find_foreign_import` uses.
+- Let `import_foreign_history` accept optional session start and end times and a timestamp per turn.
+
+Useful extras: bounded, inert provenance beyond the three origin fields, and a per-session outcome so one refused session does not fail a whole batch.
+
+## Transition plan for this plugin
+
+When a release supports recording origin, switch new imports to it and backfill origin for sessions listed in the manifest, if Hermes offers a supported way to do that. Existing sessions must not need re-importing. Verify on disposable profiles first: a fresh profile, one seeded by this version, and a repeat pass. Compare timestamps, titles, source, branch identities and search hits.

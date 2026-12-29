@@ -1,6 +1,7 @@
 manifest_version: 2
 name: conversation-importer
-version: "0.1.1"
-description: Preview ChatGPT and Claude conversation exports and import into Hermes history.
+version: "0.2.0"
+requires_hermes: ">=1.1.1"
+description: Preview ChatGPT, Codex Cloud and Claude conversation exports and import into Hermes history.
 provides_tools: []
 provides_hooks: []

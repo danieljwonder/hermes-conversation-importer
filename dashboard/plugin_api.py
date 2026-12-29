@@ -20,22 +20,23 @@ from pathlib import Path, PurePosixPath
 
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import JSONResponse
+from agent.context_references import format_reference_value
 from hermes_constants import get_hermes_home
-from hermes_cli import __version__ as HOST_VERSION
-from persistence_assembly import open_persistence, profile_scope
-
-
-# Only this adapter may use the version-specific SQLite import machinery.
-def private_writer():
-    if HOST_VERSION != '1.1.1':
-        raise RuntimeError('Writer disabled: untested Hermes version')
-    from persistence.sqlite.housekeeping._portability import (
-        _validate_import_payload, _import_session_row, new_session_id,
-    )
-    return _validate_import_payload, _import_session_row, new_session_id
+from persistence_assembly import open_persistence, open_persistence_reader, profile_scope, store_location
+from persistence.conversation.messages import NewMessage, ReplaceMode
+from persistence.conversation.sessions import MAX_TITLE_LENGTH, SessionQuery, SessionWindow, sanitize_title
+from persistence.housekeeping.maintenance import (
+    IMPORT_MAX_MESSAGES_PER_SESSION, IMPORT_MAX_SESSION_BYTES, IMPORT_MAX_SESSIONS,
+    IMPORT_MAX_TOTAL_BYTES, IMPORT_MAX_TOTAL_MESSAGES,
+)
 
 MiB = 1024**2
 HOME = Path(get_hermes_home()).resolve()
+SOURCES = ('chatgpt', 'claude', 'codex-cloud')
+# Imported sessions get a dated id ending in 24 hex digits derived from the platform and
+# the original conversation or branch id. That suffix is the identity; the date is cosmetic.
+OWN_ID = re.compile(r'\d{8}_\d{6}_([0-9a-f]{24})')
+FILE_ID = re.compile(r'[A-Za-z0-9_-]{4,200}')
 router = APIRouter()
 
 
@@ -73,12 +74,18 @@ def records(path):
             if '__MACOSX' in p.parts or p.name.startswith('._') or p.suffix.lower() != '.json':
                 continue
             official = re.fullmatch(r'conversations(?:[-_]\d+)?\.json',p.name,re.I)
-            if not official and len(p.parts)==1 and not p.name.startswith('chatgpt-export'):
+            if p.name != "codex.json" and not official and len(p.parts)==1 and not p.name.startswith('chatgpt-export'):
                 continue
             total += f.file_size
             if total > 768*MiB or f.file_size > 384*MiB or f.flag_bits & 1:
                 raise ValueError('unsupported archive size or encryption')
             obj = json.loads(z.read(f))
+            if p.name == 'codex.json':
+                if not isinstance(obj, list):
+                    raise ValueError('invalid Codex export')
+                for task in obj:
+                    yield 'codex-cloud', str(task.get('id') or ''), task
+                continue
             if isinstance(obj, dict) and 'conversations' in obj:
                 rows = obj['conversations']
             elif isinstance(obj, dict) and 'mapping' in obj:
@@ -126,7 +133,90 @@ def render(m, source):
     return role, ('\n'.join(chunks) or '[Empty message]').encode("utf8", "backslashreplace").decode()
 
 
+def assets(m):
+    """File ids a ChatGPT message points at, with the original name when the export has one."""
+    found = {}
+    def walk(x):
+        if isinstance(x, dict):
+            pointer = x.get('asset_pointer')
+            if isinstance(pointer, str) and '://' in pointer:
+                found.setdefault(pointer.split('://', 1)[1], None)
+            for v in x.values():
+                walk(v)
+        elif isinstance(x, list):
+            for v in x:
+                walk(v)
+    value = m.get('content')
+    walk(value.get('parts') if isinstance(value, dict) else None)
+    for a in (m.get('metadata') or {}).get('attachments') or []:
+        if isinstance(a, dict) and isinstance(a.get('id'), str):
+            found[a['id']] = a.get('name') if isinstance(a.get('name'), str) else found.get(a['id'])
+    return [[k, v] for k, v in found.items() if FILE_ID.fullmatch(k)]
+
+
+def cloud_task(cid, task):
+    turns = task['turns']
+    if not isinstance(turns, list):
+        raise ValueError('invalid turns')
+    if not turns:
+        return
+    base = epoch(task.get('created_at') or task.get('create_time') or turns[0].get('created_at'))
+    stamp = base or time.time()
+    start = stamp
+    messages, stamps = [], []
+    for turn in turns:
+        stamp = epoch(turn.get('created_at') or turn.get('create_time')) or stamp
+        stamps.append([turn['id'],stamp])
+        role = turn['role']
+        if role not in ('user','assistant') or (not messages and role!='user'):
+            raise ValueError('unsupported Cloud role order')
+        blocks = turn.get('input_items' if role=='user' else 'output_items') or []
+        lines = []
+        for item in blocks:
+            parts = item.get('content')
+            if isinstance(parts,list) and parts and all(isinstance(p,dict) and isinstance(p.get('text'),str) for p in parts) and item.get('role')==role:
+                lines.extend(p['text'] for p in parts)
+            else:
+                lines.append('[Archived Codex item] '+dump(item))
+        if turn.get('custom_instructions'):
+            lines.append('[Archived instructions] '+dump(turn['custom_instructions']))
+        text = '\n\n'.join(lines) or '[Empty turn]'
+        if messages and messages[-1]['role']==role:
+            messages[-1]['content']+='\n\n'+text
+        else:
+            messages.append(dict(role=role,timestamp=stamp,content=text))
+    origin = dict(tool='codex-cloud',original_id=cid,foreign_session_id='codex-cloud:'+cid,
+                  fingerprint=digest(task),stamps=stamps,undated=not base)
+    title = ('' if base else '[Undated] ')+(task.get('title') or 'Codex Cloud task')
+    yield dict(source='codex-cloud',title=title,origin=origin,started_at=start,
+               ended_at=max(t for _,t in stamps),end_reason='imported',messages=messages,lineage=[],files=[])
+
+
+def visible(m):
+    role = m['author']['role']
+    if role not in ('user','assistant') or (m.get('metadata') or {}).get('is_visually_hidden_from_conversation') or m.get('recipient') not in (None,'all'):
+        return None
+    v = m.get('content') or {}
+    text = '\n'.join(p for p in v.get('parts',[]) if isinstance(p,str)) or v.get('text')
+    if isinstance(text,str) and text.strip():
+        return role,text
+
+
+def signature(m):
+    """Digest of what a reader would see in one ChatGPT message: its text and attached files."""
+    role = m['author']['role']
+    if role not in ('user','assistant') or (m.get('metadata') or {}).get('is_visually_hidden_from_conversation') or m.get('recipient') not in (None,'all'):
+        return None
+    fact = visible(m)
+    files = sorted(k for k, _ in assets(m))
+    if fact or files:
+        return digest([role, fact[1] if fact else '', files])
+
+
 def branches(source, cid, c):
+    if source=='codex-cloud':
+        yield from cloud_task(cid,c)
+        return
     if source=='claude':
         nodes = {m['uuid']:(m.get('parent_message_uuid'),m) for m in c['chat_messages']}
         main = next(reversed(nodes),None)
@@ -152,7 +242,7 @@ def branches(source, cid, c):
         covered.update(seen)
         if not chain:
             continue
-        messages, stamps, lineage, preamble = [], [], [], []
+        messages, stamps, lineage, preamble, files = [], [], [], [], []
         stamp = base
         for mid,m in reversed(chain):
             stamp = epoch(m.get('create_time') or m.get('created_at')) or stamp
@@ -171,6 +261,8 @@ def branches(source, cid, c):
                 messages[-1]['content'] += '\n\n'+text
             else:
                 messages.append(dict(role=role,content=text,timestamp=stamp))
+            if source=='chatgpt':
+                files.extend([len(messages)-1, k, name] for k, name in assets(m))
         if not messages:
             continue
         key = cid if not number else cid+':branch:'+leaf
@@ -178,27 +270,102 @@ def branches(source, cid, c):
                       original_id=key,leaf=leaf,stamps=stamps,preamble=preamble,fingerprint=digest([messages,preamble]))
         yield dict(lineage=lineage,source=source,title=title+(f' [branch {number}]' if number else ''),
                    started_at=base or messages[0]['timestamp'],ended_at=max(t for _,t in stamps),
-                   end_reason='imported',messages=messages,origin=origin)
+                   end_reason='imported',messages=messages,origin=origin,files=files)
     if covered!=set(nodes):
         raise ValueError('cycle in graph')
 
 
-def known(conn):
-    table = {}
-    for source,raw in conn.execute("select source,origin_json from sessions where source in ('claude','chatgpt') and origin_json is not null"):
-        item = (json.loads(raw) or {}).get('imported_from') or {}
-        if item.get('foreign_session_id'):
-            table[source,item['foreign_session_id']] = item.get('fingerprint')
-    return table
+def suffix(origin):
+    return digest([origin['tool'], origin['foreign_session_id']])[:24]
 
 
-def state(table,o):
-    key = o['tool'],o['foreign_session_id']
-    if key in table:
-        return 'existing' if table[key]==o['fingerprint'] else 'changed'
-    if (o['tool'],o['original_id']) in table:
+def session_id(origin, started_at):
+    return time.strftime('%Y%m%d_%H%M%S', time.gmtime(started_at))+'_'+suffix(origin)
+
+
+def manifest_file(home):
+    return home/'conversation-importer'/'manifest.jsonl'
+
+
+def manifest(home):
+    """Provenance this plugin recorded for its own imports. A torn final line is ignored."""
+    path = manifest_file(home)
+    if not path.is_file():
+        return
+    with path.open(encoding='utf8') as lines:
+        for line in lines:
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(item, dict) and item.get('schema')==1:
+                yield item
+
+
+def record(home, entries):
+    """Append provenance and flush it to disk. Raises if it cannot be written."""
+    if not entries:
+        return
+    path = manifest_file(home)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise ValueError('unsafe manifest')
+    fd = os.open(path, os.O_WRONLY|os.O_APPEND|os.O_CREAT, 0o600)
+    with os.fdopen(fd, 'a', encoding='utf8') as out:
+        for item in entries:
+            out.write(dump(dict(schema=1, **item))+'\n')
+        out.flush()
+        os.fsync(out.fileno())
+
+
+def known(home):
+    """What this profile already holds, read through the storage interface.
+
+    Returns (table, own): table maps (platform, foreign id) to the recorded fingerprint and
+    session, from Hermes's own origin field or from the manifest; own maps (platform, id suffix)
+    to every session carrying one of this plugin's ids, which still identifies an import when
+    the manifest is missing.
+    """
+    table, own = {}, {}
+    if not (home/'state.db').is_file():
+        return table, own
+    query = SessionQuery(sources=SOURCES, include_archived=True, include_hidden=True, min_message_count=0)
+    with open_persistence_reader(home) as store:
+        offset = 0
+        while True:
+            page = store.sessions.list_sessions(query, SessionWindow(limit=500, offset=offset), compact_rows=True, include_preview=False)
+            if not page:
+                break
+            offset += len(page)
+            for entry in page:
+                row = entry.session
+                item = (row.origin or {}).get('imported_from') or {}
+                if item.get('foreign_session_id'):
+                    table[row.source, item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=row.session_id)
+                match = OWN_ID.fullmatch(row.session_id)
+                if match:
+                    own[row.source, match[1]] = row.session_id
+    for item in manifest(home):
+        if item.get('kind')=='session' and own.get((item.get('tool'), str(item.get('session'))[-24:]))==item.get('session'):
+            table[item['tool'], item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=item['session'], recorded=True)
+    return table, own
+
+
+def state(found, o):
+    table, own = found
+    hit = table.get((o['tool'], o['foreign_session_id']))
+    if hit:
+        return 'existing' if hit['fingerprint']==o['fingerprint'] else 'changed'
+    if (o['tool'], suffix(o)) in own:
+        return 'unrecorded'
+    if (o['tool'], o['original_id']) in table:
         return 'legacy'
     return 'new'
+
+
+def located(found, o):
+    table, own = found
+    return (table.get((o['tool'], o['foreign_session_id'])) or {}).get('session') or own.get((o['tool'], suffix(o)))
 
 
 def family(source, cid, c):
@@ -215,9 +382,14 @@ def family(source, cid, c):
 def candidates(stage, source, group, counts):
     rows = []
     seen = set()
+    texts = {}
     total = 0
     for cid,body in stage.execute('select cid,body from raw where source=? and family=? order by score desc,cid',(source,group)):
-        for row in branches(source,cid,json.loads(body)):
+        raw = json.loads(body)
+        if source=='chatgpt':
+            texts[cid] = {k:v for k,node in raw['mapping'].items()
+                          if node.get('message') and (v:=signature(node['message']))}
+        for row in branches(source,cid,raw):
             chain = tuple(row.pop('lineage'))
             if source=='chatgpt' and chain and chain in seen:
                 counts['repeat_paths']+=1
@@ -229,6 +401,8 @@ def candidates(stage, source, group, counts):
                 seen.add(chain)
             rows.append((cid,chain,row))
     primary = rows[0][0] if rows else None
+    covered = set()
+    used = set()
     for cid,chain,row in rows:
         o = row['origin']
         if source=='chatgpt':
@@ -236,41 +410,89 @@ def candidates(stage, source, group, counts):
                 counts['repeat_paths']+=1
                 continue
             o['foreign_session_id'] = source+':'+group+('' if ':branch:' not in o['original_id'] else ':branch:'+o['leaf'])
+            content = {texts[cid][k] for k,_ in o['stamps'] if k in texts[cid]}
             if cid!=primary:
-                o['hold'] = True
+                key = source+':'+group+':branch:'+o['leaf']
+                if key in used:
+                    key += ':'+digest(cid)[:12]
+                if content-covered:
+                    o['foreign_session_id'] = key
+                    row['title'] += ' [alternate branch]'
+                else:
+                    o['hold'] = True
+            if not o.get('hold'):
+                used.add(o['foreign_session_id'])
+                covered.update(content)
             o['family'] = group
         yield row
 
-def plan(path, stage, table):
+def fits(row):
+    """Hermes's import limits for one session, with room left for file references."""
+    payload = {k: row[k] for k in ('source','title','started_at','ended_at','end_reason','messages')}
+    return len(row['messages'])<=IMPORT_MAX_MESSAGES_PER_SESSION and len(dump(payload).encode())<=IMPORT_MAX_SESSION_BYTES-256*1024
+
+
+def archive_files(z):
+    """File id -> archive member for attachment files, matched by the id at the start of the name."""
+    index = {}
+    for member in z.infolist():
+        p = PurePosixPath(member.filename.replace('\\', '/'))
+        if member.is_dir() or '__MACOSX' in p.parts or p.name.startswith('.') or p.suffix.lower() in ('.json','.html'):
+            continue
+        match = re.match(r'file[-_][A-Za-z0-9]+', p.name)
+        for key in {match[0] if match else None, p.stem}:
+            if key and FILE_ID.fullmatch(key):
+                index.setdefault(key, member)
+    return index
+
+
+def plan(path, stage, found):
     counts = Counter()
     stage.executescript('create table raw(source,cid,score,body,family,primary key(source,cid)); create index families on raw(source,family); create table batch(status,title,body)')
     for source,cid,c in records(path):
         if not cid or len(cid)>200 or ':branch:' in cid:
             raise ValueError('missing or invalid id')
         counts['records']+=1
-        score = len(c.get('mapping') or c.get('chat_messages') or [])
+        score = len(c.get('mapping') or c.get('chat_messages') or c.get('turns') or [])
         stage.execute('insert into raw values(?,?,?,?,?) on conflict(source,cid) do update set score=excluded.score,body=excluded.body,family=excluded.family where excluded.score>=raw.score',(source,cid,score,dump(c),family(source,cid,c)))
+    with zipfile.ZipFile(path) as z:
+        available = archive_files(z)
+        for m in z.infolist():
+            if PurePosixPath(m.filename).name=='group_chats.json' and m.file_size<=64*MiB and not m.flag_bits & 1:
+                groups = json.loads(z.read(m))
+                counts['group_chats'] += len(groups.get('chats') or []) if isinstance(groups, dict) else 0
     if not counts['records']:
         raise ValueError('no conversations')
     size = 0
+    wanted = set()
     counts['unique_ids']=stage.execute('select count(*) from raw').fetchone()[0]
     for source,group in stage.execute('select distinct source,family from raw order by source,family'):
         counts[source]+=1
         n = 0
         for row in candidates(stage,source,group,counts):
-            status = 'review' if row['origin'].get('hold') else state(table,row['origin'])
+            status = 'duplicate' if row['origin'].get('hold') else state(found,row['origin'])
+            if status=='new' and not fits(row):
+                status = 'oversized'
+            if source=='codex-cloud':
+                counts['undated'] += int(row['origin']['undated'])
             data = dump(row)
             size += len(data.encode())
             if size>2048*MiB or len(data)>32*MiB:
                 raise ValueError('expanded history exceeds limit')
             stage.execute('insert into batch values(?,?,?)',(status,row['title'],data))
             counts[status]+=1
-            if status!='review':
+            if status not in ('duplicate','oversized'):
                 n+=1
                 counts['messages']+=len(row['messages'])
+                if status in ('new','unrecorded','existing'):
+                    wanted.update(k for _,k,_ in row['files'])
         counts['empty']+=int(n==0)
         counts['branches']+=max(n-1,0)
-    counts['overlap']=counts['records']-counts['claude']-counts['chatgpt']
+    counts['overlap']=counts['records']-counts['claude']-counts['chatgpt']-counts['codex-cloud']
+    present = wanted & set(available)
+    counts.update(files=len(wanted), files_present=len(present), files_missing=len(wanted-present),
+                  files_bytes=sum(available[k].file_size for k in present),
+                  files_unreferenced=len({m.filename for m in available.values()}-{available[k].filename for k in present}))
     stage.commit()
     return dict(counts)
 
@@ -291,61 +513,299 @@ def snapshot(home, directory):
     return target
 
 
-def apply_batch(home, stage):
-    validate, insert, mint = private_writer()
-    if not stage.execute("select 1 from batch where status='new'").fetchone():
-        raise ValueError('no new history')
-    backup = snapshot(home,home/'conversation-importer'/'backups')
+KINDS = ((b'\x89PNG\r\n\x1a\n','.png'),(b'\xff\xd8\xff','.jpg'),(b'GIF8','.gif'),(b'BM','.bmp'),(b'%PDF','.pdf'),(b'PK\x03\x04','.zip'),(b'OggS','.ogg'),(b'ID3','.mp3'))
+# Raster types Hermes serves to its apps as pictures. SVG can carry script and stays a plain file.
+PICTURES = {'.png':'.png', '.jpg':'.jpg', '.jpeg':'.jpg', '.gif':'.gif', '.webp':'.webp', '.bmp':'.bmp'}
+
+
+def sniff(head):
+    kind = next((ext for magic,ext in KINDS if head.startswith(magic)), '')
+    if not kind and head[:4]==b'RIFF':
+        kind = {b'WEBP':'.webp', b'WAVE':'.wav'}.get(head[8:12], '')
+    if not kind and head[4:8]==b'ftyp':
+        kind = '.mp4'
+    return kind
+
+
+def safe_name(name, key, head):
+    """A plain file name for an attachment and whether its bytes are a picture. Never a path, never hidden."""
+    kind = sniff(head)
+    name = PurePosixPath(str(name or '').replace('\\','/')).name
+    name = re.sub(r'[\x00-\x1f\x7f`"\'\\]', '_', name).strip().lstrip('.')[:120] or key+(kind or '.bin')
+    picture = kind in PICTURES
+    if picture and PICTURES.get(PurePosixPath(name).suffix.lower())!=PICTURES[kind]:
+        name += kind
+    if not picture and PurePosixPath(name).suffix.lower() in PICTURES:
+        name += '.bin'
+    return name, picture
+
+
+def reference(entry, role):
+    """The line Hermes's apps read to show a stored file with a message."""
+    if entry['picture'] and role=='user':
+        return '@image:'+format_reference_value(entry['path'])
+    return 'MEDIA:'+entry['path']
+
+
+def copy_files(home, archive, names):
+    """Copy referenced attachment files out of the export into the profile's media folders.
+
+    Pictures go under ``images/`` and everything else under ``attachments/``, the folders Hermes
+    keeps chat media in and serves to its apps. Files are stored once per content hash, so
+    branches of one conversation share a copy.
+    Returns file id -> {path, name, sha256, size, picture}; ids absent from the archive are left out.
+    """
+    roots = {True: home/'images'/'conversation-importer', False: home/'attachments'/'conversation-importer'}
+    for root in roots.values():
+        root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if root.resolve()!=root:
+            raise ValueError('unsafe media folder')
+    root = roots[False]
+    copied = {}
+    with zipfile.ZipFile(archive) as z:
+        available = archive_files(z)
+        for key in sorted(names):
+            member = available.get(key)
+            if not member or member.flag_bits & 1 or member.file_size>1024*MiB:
+                continue
+            sha = hashlib.sha256()
+            head = b''
+            written = 0
+            fd, temp = tempfile.mkstemp(prefix='.part-', dir=root)
+            try:
+                with os.fdopen(fd, 'wb') as out, z.open(member) as data:
+                    while chunk := data.read(MiB):
+                        written += len(chunk)
+                        if written>member.file_size:
+                            raise ValueError('attachment larger than declared')
+                        head = head or chunk[:16]
+                        sha.update(chunk)
+                        out.write(chunk)
+                name, picture = safe_name(names[key], key, head)
+                folder = roots[picture]/sha.hexdigest()[:32]
+                folder.mkdir(mode=0o700, exist_ok=True)
+                target = folder/name
+                if target.is_symlink():
+                    raise ValueError('unsafe attachment target')
+                if not (target.is_file() and target.stat().st_size==written):
+                    os.replace(temp, target)
+                    os.chmod(target, 0o600)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+            copied[key] = dict(id=key, path=str(target), name=target.name, sha256=sha.hexdigest(), size=written, picture=picture)
+    return copied
+
+
+def attach(store, sid, planned, files, counts):
+    """Add file reference lines to a session that is already in Hermes.
+
+    Only appends lines to the messages that carried the files. A message is touched only if it
+    still reads exactly as it was imported, apart from lines this function added earlier.
+    Replies can only be rewritten together with the whole transcript, so that happens only when
+    the session is otherwise untouched since import; in a session that was continued in Hermes,
+    files on replies are left out and counted.
+    """
+    stored = list(store.messages.read_transcript(sid))
+    def ours(row, index):
+        if index>=len(planned) or row.role!=planned[index]['role'] or not isinstance(row.content, str):
+            return False
+        base = planned[index]['content']
+        rest = row.content[len(base):]
+        return row.content.startswith(base) and all(line.startswith(('@image:','MEDIA:')) for line in rest.split('\n')[1:]) and rest[:1] in ('','\n')
+    wanted = {}
+    for index, entry in files:
+        if index<len(stored) and ours(stored[index], index):
+            line = reference(entry, stored[index].role)
+            if line not in stored[index].content.split('\n') and line not in wanted.setdefault(index, []):
+                wanted[index].append(line)
+        else:
+            counts['unattached'] += 1
+    wanted = {index: lines for index, lines in wanted.items() if lines}
+    if not wanted:
+        return
+    text = lambda index: stored[index].content+''.join('\n'+line for line in wanted.get(index, []))
+    replies = [index for index in wanted if stored[index].role!='user']
+    untouched = len(stored)==len(planned) and all(ours(row, index) and not row.tool_calls for index, row in enumerate(stored))
+    if replies and untouched:
+        store.messages.replace_transcript(sid, [NewMessage(role=row.role, content=text(index), timestamp=row.timestamp)
+                                                for index, row in enumerate(stored)], ReplaceMode.PRESERVE_EXISTING_ARCHIVE)
+        done = set(wanted)
+    else:
+        done = {index for index in wanted if index not in replies and store.messages.set_user_message_content(sid, stored[index].id, text(index))}
+    after = list(store.messages.read_transcript(sid))
+    if len(after)!=len(stored) or any((a.role, a.timestamp, a.content)!=(b.role, b.timestamp, text(i) if i in done else b.content)
+                                      for i,(a,b) in enumerate(zip(after, stored))):
+        raise ValueError('attachment verification failed')
+    counts['attached'] += sum(len(wanted[index]) for index in done)
+    counts['unattached'] += sum(len(lines) for index, lines in wanted.items() if index not in done)
+
+
+def unique_title(store, wanted, taken, tail):
+    """Hermes keeps titles unique per profile and caps their length. The full title stays in the manifest."""
+    def shaped(extra=''):
+        text = sanitize_title(re.sub(r'\s+',' ',wanted).strip()[:MAX_TITLE_LENGTH]) or 'Untitled'
+        if len(text)+len(extra)>MAX_TITLE_LENGTH or len(wanted.strip())>MAX_TITLE_LENGTH:
+            text = text[:MAX_TITLE_LENGTH-len(extra)-1].rstrip()+'…'
+        return text+extra
+    title = shaped()
+    for size in (8, 16, 24):
+        if title not in taken and store.sessions.get_by_title(title) is None:
+            break
+        title = shaped(' ('+tail[:size]+')')
+    taken.add(title)
+    return title
+
+
+def submit(store, pending, counts):
+    """Write one group of sessions through Hermes's importer, then read each one back."""
+    try:
+        result = store.maintenance.import_sessions([item for item,_ in pending])
+        failed = not result.ok
+    except Exception:
+        failed = True
+    if failed:
+        if len(pending)>1:
+            # Hermes refuses a whole group for one bad entry. Retry singly to isolate it.
+            return [entry for one in pending for entry in submit(store,[one],counts)]
+        counts['refused'] += 1
+        return []
+    entries = []
+    for item, origin in pending:
+        sid = item['id']
+        saved = store.sessions.get(sid)
+        if sid in result.imported_ids:
+            actual = [(m.role, m.timestamp, m.content) for m in store.messages.read_transcript(sid)]
+            if (saved is None or (saved.source, saved.title, saved.started_at)!=(item['source'], item['title'], item['started_at'])
+                    or actual!=[(m['role'], m['timestamp'], m['content']) for m in item['messages']]):
+                raise ValueError('session verification failed')
+            counts['added'] += 1
+        elif saved is None:
+            raise ValueError('session missing after import')
+        entries.append(dict(kind='session', session=sid, title=origin.pop('title'), started_at=item['started_at'],
+                            imported_at=time.time(), **origin))
+    return entries
+
+
+def apply_batch(home, stage, archive=None):
+    """Import staged sessions. With *archive*, also copy their attachment files into the profile
+    and show them with their messages, in new sessions and in sessions imported earlier."""
+    todo = stage.execute("select count(*) from batch where status in ('new','unrecorded')").fetchone()[0]
+    if not todo and not archive:
+        raise ValueError('nothing to import')
+    found = known(home)
+    counts = Counter()
+    names = {}
+    if archive:
+        for body, in stage.execute("select body from batch where status in ('new','unrecorded','existing')"):
+            names.update((k, name) for _,k,name in json.loads(body)['files'])
+    backup = snapshot(home,home/'conversation-importer'/'backups') if names or stage.execute("select 1 from batch where status='new'").fetchone() else None
+    copied = copy_files(home, archive, names) if names else {}
+    filed = {(item.get('session'), entry.get('id')) for item in manifest(home) for entry in item.get('files') or []}
     scope = profile_scope(home=home)
+    if Path(store_location(scope)).resolve()!=home/'state.db':
+        raise ValueError('profile mismatch')
     with open_persistence(scope,eager=True) as store:
-        holder = store._store.holder()
-        def write(conn):
-            if Path(conn.execute('pragma database_list').fetchone()[2]).resolve()!=home/'state.db':
-                raise ValueError('profile mismatch')
-            previous = known(conn)
-            titles = {r[0] for r in conn.execute('select title from sessions')}
-            added = 0
-            for body, in stage.execute("select body from batch where status='new'"):
-                row = json.loads(body)
-                origin = row.pop('origin')
-                if state(previous,origin)!='new':
-                    raise ValueError('preview expired')
-                sid = mint(datetime.fromtimestamp(row['started_at']),hex_len=12)
-                row['id'] = sid
-                if row['title'] in titles:
-                    row['title'] += ' ('+sid[-12:]+')'
-                titles.add(row['title'])
-                normalized, errors = validate([row])
-                if errors:
-                    raise ValueError('unsupported Hermes payload: '+errors[0]['error'][:80])
-                item = normalized[0]
-                insert(holder,conn,item['session'],item['messages'],sid)
-                provenance = dump({'imported_from':origin})
-                conn.execute('update sessions set origin_json=?,profile_name=? where id=?',(provenance,scope.name,sid))
-                check = tuple(conn.execute('select source,title,started_at,origin_json from sessions where id=?',(sid,)).fetchone())
-                if check!=(row['source'],row['title'],row['started_at'],provenance):
-                    raise ValueError('session verification failed')
-                saved = conn.execute('select role,timestamp,content from messages where session_id=? order by id',(sid,))
-                for actual, expected in zip(saved,row['messages'],strict=True):
-                    if tuple(actual)!=(expected['role'],expected['timestamp'],expected['content']):
-                        raise ValueError('message verification failed')
-                previous[origin['tool'],origin['foreign_session_id']] = origin['fingerprint']
-                added+=1
-            return added
-        return dict(added=holder._execute_write(write),backup=backup.name)
+        pending, size, turns, taken = [], 0, 0, set()
+        def flush():
+            nonlocal pending, size, turns
+            record(home, submit(store, pending, counts))
+            pending, size, turns = [], 0, 0
+        for status,body in stage.execute("select status,body from batch where status in ('new','unrecorded','existing') order by rowid").fetchall():
+            row = json.loads(body)
+            origin = row.pop('origin')
+            files = [(i, copied[k]) for i,k,_ in row.pop('files') if k in copied]
+            row.pop('lineage', None)
+            if status!='new':
+                sid = located(found, origin)
+                if files:
+                    attach(store, sid, row['messages'], files, counts)
+                extra = [entry for _,entry in files if (sid, entry['id']) not in filed]
+                if status=='unrecorded':
+                    record(home, [dict(kind='session', session=sid, title=row['title'], started_at=row['started_at'],
+                                       imported_at=None, files=extra, **origin)])
+                    counts['recorded'] += 1
+                elif extra:
+                    record(home, [dict(kind='files', session=sid, tool=origin['tool'],
+                                       foreign_session_id=origin['foreign_session_id'], files=extra)])
+                filed.update((sid, entry['id']) for entry in extra)
+                counts['files'] += len(extra)
+                continue
+            if state(found, origin)!='new':
+                raise ValueError('preview expired')
+            row['id'] = session_id(origin, row['started_at'])
+            origin['title'] = row['title']
+            row['title'] = unique_title(store, row['title'], taken, row['id'][-24:])
+            plain = dump(row)
+            for index, entry in files:
+                row['messages'][index]['content'] += '\n'+reference(entry, row['messages'][index]['role'])
+            if len(dump(row).encode())>IMPORT_MAX_SESSION_BYTES:
+                row = json.loads(plain)
+            origin['files'] = [entry for _,entry in files]
+            counts['files'] += len(files)
+            weight = len(dump(row).encode())
+            if pending and (len(pending)>=min(100,IMPORT_MAX_SESSIONS) or size+weight>IMPORT_MAX_TOTAL_BYTES-MiB
+                            or turns+len(row['messages'])>IMPORT_MAX_TOTAL_MESSAGES):
+                flush()
+            pending.append((row, origin))
+            size += weight
+            turns += len(row['messages'])
+        if pending:
+            flush()
+    return dict(added=counts['added'], recorded=counts['recorded'], refused=counts['refused'], files=counts['files'],
+                attached=counts['attached'], unattached=counts['unattached'], files_missing=len(set(names)-set(copied)), backup=backup.name if backup else None)
 
 
 # Explicit opt-in only. A local memory server may itself call external providers.
+def memory_items(stage):
+    seen = set()
+    for status,body in stage.execute("select status,body from batch where status in ('existing','unrecorded','new') order by status='new',rowid"):
+        row = json.loads(body)
+        source = row['source']
+        if source=='codex-cloud':
+            continue
+        origin = row['origin']
+        cid = origin['original_id'].split(':branch:')[0]
+        raw = json.loads(stage.execute('select body from raw where source=? and cid=?',(source,cid)).fetchone()[0])
+        nodes = raw['mapping'] if source=='chatgpt' else {m['uuid']:m for m in raw['chat_messages']}
+        group = origin.get('family',cid)
+        item = None
+        for k,t in origin['stamps']:
+            if source=='chatgpt':
+                m = nodes[k]['message']
+                fact = visible(m)
+                if not fact:
+                    continue
+                role,text = fact
+            else:
+                m = nodes[k]
+                role = 'user' if m['sender']=='human' else 'assistant'
+                text = m.get('text') or '\n'.join(p.get('text','') for p in m.get('content') or [] if p.get('type')=='text')
+                if not text.strip():
+                    continue
+            key = digest([source,group,m.get('id') or k,role,text])
+            if key in seen:
+                continue
+            seen.add(key)
+            if status!='new':
+                continue
+            stamp = datetime.fromtimestamp(t,timezone.utc).isoformat()
+            line = stamp+' '+role+': '+text+'\n\n'
+            if item is None or item['timestamp'][:10]!=stamp[:10] or len(item['content'])+len(line)>40000:
+                if item:
+                    yield item
+                item = dict(document_id='history-v2-'+key,content='',update_mode='replace',
+                            tags=['source:'+source],timestamp=stamp)
+            item['content']+=line
+        if item:
+            yield item
+
+
 def retain(stage, receipt):
     accepted = 0
     with receipt.open('x',encoding='utf8') as log:
-        for body, in stage.execute("select body from batch where status='new'"):
-            row = json.loads(body)
-            origin = row['origin']
-            doc = 'history-'+digest([origin['tool'],origin['foreign_session_id']])
-            text = '\n\n'.join(m['role']+': '+m['content'] for m in row['messages'])
-            item = dict(document_id=doc,content=text,update_mode='replace',
-                        tags=['source:'+origin['tool']],timestamp=datetime.fromtimestamp(row['started_at'],timezone.utc).isoformat())
+        for item in memory_items(stage):
+            doc = item['document_id']
             client = http.client.HTTPConnection('127.0.0.1',8888,timeout=60)
             try:
                 client.request('POST','/v1/default/banks/hermes/memories',dump({'items':[item],'async':True}).encode(),{'Content-Type':'application/json'})
@@ -376,17 +836,15 @@ def sweep():
             timer.start()
 
 
-def work(j, commit, memory):
+def work(j, commit, memory, files=False):
     try:
         with closing(sqlite3.connect(j['path']/'plan.sqlite')) as stage:
             if not commit:
-                with closing(sqlite3.connect((HOME/'state.db').as_uri()+'?mode=ro',uri=True)) as db:
-                    table = known(db)
-                counts = plan(j['path']/'upload',stage,table)
+                counts = plan(j['path']/'upload',stage,known(HOME))
                 j.update(counts=counts,approval=secrets.token_hex(16),state='ready')
             else:
-                result = apply_batch(HOME,stage)
-                if memory:
+                result = apply_batch(HOME,stage,j['path']/'upload' if files else None)
+                if memory and result['added']:
                     try:
                         result['submitted'] = retain(stage,HOME/'conversation-importer'/'backups'/(result['backup']+'.receipts'))
                     except Exception:
@@ -443,10 +901,12 @@ def batch(body: dict):
         if op in ('preview','commit'):
             commit = op=='commit'
             memory = body.get('memory') is True
+            files = commit and body.get('files') is True
             if commit:
-                if HOST_VERSION!='1.1.1':
+                c = j.get('counts') or {}
+                if phase!='ready' or body.get('approval')!=j['approval'] or body.get('confirm')!='IMPORT':
                     raise HTTPException(409)
-                if phase!='ready' or body.get('approval')!=j['approval'] or not j['counts'].get('new') or body.get('confirm')!='IMPORT':
+                if not (c.get('new') or c.get('unrecorded') or (files and c.get('files_present'))):
                     raise HTTPException(409)
                 if memory and body.get('retain')!='SEND':
                     raise HTTPException(409)
@@ -455,7 +915,7 @@ def batch(body: dict):
             if any(v['state'] in ('scanning','writing') for v in jobs.values()):
                 raise HTTPException(409)
             j['state'] = 'writing' if commit else 'scanning'
-            threading.Thread(target=work,args=(j,commit,memory),daemon=True).start()
+            threading.Thread(target=work,args=(j,commit,memory,files),daemon=True).start()
             return result(dict(started=True))
         if op=='status':
             info = {k:j[k] for k in ('state','counts','result') if k in j}
@@ -464,7 +924,6 @@ def batch(body: dict):
                 if type(page)!=int or not 0<=page<=100000:
                     raise HTTPException(400)
                 info['approval'] = j['approval']
-                info['can_write'] = HOST_VERSION=='1.1.1'
                 with closing(sqlite3.connect(j['path']/'plan.sqlite')) as db:
                     rows = db.execute('select status,substr(title,1,140),json_extract(body,\'$.source\'),json_extract(body,\'$.started_at\') from batch order by rowid limit 21 offset ?', (page*20,)).fetchall()
                     info.update(rows=rows[:20],more=len(rows)>20)
