@@ -22,7 +22,7 @@ Upload the official export ZIP in Hermes Desktop, check what will come across, a
 
 Once your history is in Hermes, it is worth revisiting. I also built [On This Day](https://github.com/danieljwonder/hermes-on-this-day), a free companion plugin that shows the conversations you had on today's date in earlier years. Imported chats appear there on the right days, next to your Hermes ones.
 
-You don't need it to import. It is simply a good reason to.
+The importer works on its own. On This Day gives all that history a way to resurface.
 
 ## Get started
 
