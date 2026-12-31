@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.3
+
+- Adds a licence and documents the restart needed after an update. No code changes.
+
 ## 0.4.2
 
 - An export that is older than the copy in Hermes no longer offers to update that conversation. It is counted as "Hermes has a newer version" and left alone.

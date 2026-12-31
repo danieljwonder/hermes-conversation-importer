@@ -69,6 +69,8 @@ A chat you deleted in Hermes stays deleted. The preview shows it as new, Hermes 
 
 ## Upgrading and rolling back
 
+After installing or updating the plugin, restart Hermes. The running server keeps the previous backend until it restarts, even when the installer reports that no restart is needed. If the import screens look new but the results do not match this README, that is the cause.
+
 Each release is tagged (`v0.3.1`, `v0.4.0`, ...). A newer release can render conversations differently. When it does, the preview reports chats you imported earlier as having a newer version, and the update option rewrites them in place.
 
 To go back: install the earlier tag with `hermes plugins install <repo> --ref <commit> --force`, restart Hermes, and run the same export through the update option again. The earlier release sees its own rendering as the newer version and restores it. Every update also takes a full backup of the session database first, listed under `conversation-importer/backups/`.
