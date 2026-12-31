@@ -2,6 +2,12 @@
 
 Import ChatGPT, Codex Cloud and Claude conversation exports into Hermes as native sessions, with their original dates. You upload the export ZIP in Hermes Desktop, review a preview, then import. This is a community plugin, not a first-party import utility.
 
+![The review screen before an import](docs/screenshots/review.png)
+
+![The finish screen after an import](docs/screenshots/finish.png)
+
+The screenshots use made-up example conversations.
+
 ## Which importer should I use?
 
 - **ChatGPT or Claude web conversations:** Use this plugin with an export ZIP.
