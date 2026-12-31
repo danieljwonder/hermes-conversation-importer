@@ -22,6 +22,7 @@ Plan on the ZIP being gone one day. Anything this plugin does not carry across i
 | Codex Cloud tasks, including code and diffs | Yes, as inert text. Tasks with no date are titled `[Undated]` and sorted by import time |
 | Web citations | Yes, as ordinary links in the reply |
 | Model reasoning summaries | Yes, as the reply's reasoning, not in its text |
+| Web pages a search returned | Yes, as a list of links in the reply's reasoning (first 100 per reply) |
 | Code the assistant ran, its output, and canvas documents | Yes, as code blocks and text in the reply. Never as live tool calls |
 | Voice messages | The transcript, plus the audio file if you include files |
 | Search calls, fetched web pages, memory writes, custom instructions and other internal records | No. The transcript holds what you saw in the chat |

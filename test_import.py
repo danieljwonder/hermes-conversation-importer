@@ -427,7 +427,9 @@ class TestImport(unittest.TestCase):
             'd':message('d','tool',dict(content_type='tether_quote',url='https://example.org',text='page dump'),'c',1700000003),
             'e':message('e','assistant',dict(content_type='reasoning_recap',content='Worked for 5s'),'d',1700000004),
             'f':message('f','assistant',text('Try '+E('entity','["product","Billy","a shelf"]')+'. '+E('cite','turn7view0')+E('genui','{"citation":{"ref":"turn7view0"}}')+E('filecite','turn1file0')),
-                        'e',1700000005,content_references=refs,citations=[dict(x=1)]),
+                        'e',1700000005,content_references=refs,citations=[dict(x=1)],search_result_groups=[dict(domain='example.org',entries=[
+                            dict(url='https://example.org/a?utm_source=chatgpt.com',title='Shelf [guide]',snippet='page text'),
+                            dict(url='https://example.org/a',title='Duplicate'),dict(url='javascript:alert(1)',title='Bad'),dict(url='https://example.org/b',attribution='example.org')])]),
             'g':message('g','user',dict(content_type='multimodal_text',parts=[dict(content_type='audio_transcription',text='And in oak?',direction='in'),
                         dict(content_type='real_time_user_audio_video_asset_pointer',audio_asset_pointer=dict(asset_pointer='sediment://file_voice1'))]),'f',1700000006),
             'h':message('h','assistant',dict(content_type='code',language='unknown',text='print(2+2)'),'g',1700000007,recipient='python'),
@@ -439,12 +441,12 @@ class TestImport(unittest.TestCase):
         user, reply, voice, last = row['messages']
         self.assertEqual((user['content'],voice['content']),('Find a shelf','And in oak?'))
         self.assertEqual(reply['content'],'Try Billy. ([example.org](https://example.org/a))([example.org](https://example.org/a))')
-        self.assertEqual(reply['reasoning'],'Comparing sizes\n\nDepth matters.')
+        self.assertEqual(reply['reasoning'],'Comparing sizes\n\nDepth matters.\n\nSearched 2 web pages:\n- [Shelf guide](https://example.org/a)\n- [example.org](https://example.org/b)')
         self.assertEqual(last['content'],'```python\nprint(2+2)\n```\n\n```\n4\n```\n\n**plan**\n\n# Plan\n\n[Image]\n\nDone')
         self.assertEqual(sorted(k for _,k,_ in row['files']),['file-drawn1','file_voice1'])
         self.assertEqual(len(row['origin']['stamps']),12)
         blob = json.dumps(row['messages'])
-        for junk in ('content_type','Historical','page dump','search(','Worked for','\\ue2','turn7','utm_source'):
+        for junk in ('content_type','Historical','page dump','page text','javascript:','search(','Worked for','\\ue2','turn7','utm_source'):
             self.assertNotIn(junk,blob)
         claude = dict(uuid='c1',name='C',created_at='2024-01-01T00:00:00Z',chat_messages=[
             dict(uuid='m1',sender='human',text='Hi',created_at='2024-01-01T00:00:00Z',attachments=[dict(file_name='notes.txt',extracted_content='secret body')]),
@@ -455,7 +457,7 @@ class TestImport(unittest.TestCase):
         raw = archive({'conversations.json':[dict(id='tidy',title='Tidy',create_time=1700000000,mapping=graph,current_node='l')]})
         self.commit(self.preview(raw))
         self.call('discard')
-        self.assertEqual(self.rows("select reasoning from messages where reasoning is not null"),[('Comparing sizes\n\nDepth matters.',)])
+        self.assertEqual(self.rows("select substr(reasoning,1,31) from messages where reasoning is not null"),[('Comparing sizes\n\nDepth matters.',)])
     def test_changed_conversations_can_be_updated(self):
         def export(extra=False):
             def chat(cid):

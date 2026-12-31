@@ -168,6 +168,24 @@ def hidden(m):
     return role not in ('user','assistant') or (m.get('metadata') or {}).get('is_visually_hidden_from_conversation') or m.get('recipient') not in (None,'all')
 
 
+def searched(meta, limit=100):
+    """The web pages a reply's search returned, as a Markdown list for its reasoning."""
+    pages = {}
+    for group in meta.get('search_result_groups') or []:
+        for entry in (group.get('entries') if isinstance(group, dict) else None) or []:
+            url = isinstance(entry, dict) and entry.get('url')
+            if isinstance(url, str) and url.startswith(('http://','https://')):
+                url = TRACKING.sub('', url)
+                name = entry.get('title') or entry.get('attribution') or group.get('domain') or url
+                pages.setdefault(url, re.sub(r'[\[\]\s]+', ' ', PRIVATE.sub('', str(name))).strip()[:160] or url)
+    if not pages:
+        return ''
+    lines = [f'- [{name}]({url})' for url, name in list(pages.items())[:limit]]
+    if len(pages)>limit:
+        lines.append(f'- and {len(pages)-limit} more')
+    return f"Searched {len(pages)} web page{'s' if len(pages)!=1 else ''}:\n"+'\n'.join(lines)
+
+
 def context(m):
     """Plain text of a hidden message, for the import manifest."""
     value = m.get('content') or {}
@@ -201,7 +219,7 @@ def render(m, source):
     target = m.get('recipient')
     text = value.get('text') if isinstance(value.get('text'), str) else ''
     if kind=='thoughts':
-        return 'assistant', '', thinking(value.get('thoughts'))
+        return 'assistant', '', '\n\n'.join(x for x in (thinking(value.get('thoughts')), searched(meta)) if x)
     if role=='assistant' and target=='python' and text.strip():
         return 'assistant', fenced(text, 'python'), ''
     if role=='assistant' and target=='canmore.create_textdoc':
@@ -220,7 +238,7 @@ def render(m, source):
         chunks = [LABELS[p['content_type']] for p in value.get('parts') or [] if isinstance(p, dict) and p.get('content_type') in LABELS][:1]
         return 'assistant', '\n\n'.join(chunks), ''
     if hidden(m) or kind not in (None,'text','multimodal_text'):
-        return ('assistant' if role!='user' else 'user'), '', ''
+        return ('assistant' if role!='user' else 'user'), '', (searched(meta) if role=='assistant' else '')
     label = ''
     for part in value.get('parts') or []:
         if isinstance(part, str):
@@ -233,7 +251,7 @@ def render(m, source):
                 label = label or LABELS.get(part.get('content_type'), '')
     if not chunks and (label or meta.get('attachments')):
         chunks.append(label or '[File]')
-    return role, '\n\n'.join(chunks).encode("utf8", "backslashreplace").decode(), ''
+    return role, '\n\n'.join(chunks).encode("utf8", "backslashreplace").decode(), (searched(meta) if role=='assistant' else '')
 
 
 def assets(m):
