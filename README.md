@@ -19,7 +19,7 @@ Plan on the ZIP being gone one day. Anything this plugin does not carry across i
 | Conversation text, in order | Yes, as a native session with the platform as its source |
 | Original session and message dates | Yes |
 | Edited prompts and regenerated replies | Yes. Each alternate branch is a separate, complete session. Shared earlier messages repeat in each branch |
-| Codex Cloud tasks, including code and diffs | Yes, as inert text. Tasks with no date are titled `[Undated]` and sorted by import time |
+| Codex Cloud tasks | Yes: the conversation, each pull request with its summary and diff, and the branch and files read in the reasoning. Tasks with no date are titled `[Undated]` and sorted by import time |
 | Web citations | Yes, as ordinary links in the reply |
 | Model reasoning summaries | Yes, as the reply's reasoning, not in its text |
 | Web pages a search returned | Yes, as a list of links in the reply's reasoning (first 100 per reply) |

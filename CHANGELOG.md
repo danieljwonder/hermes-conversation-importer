@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1
+
+- Codex Cloud tasks read like the rest: the reply text, each pull request with its summary and diff, and the branch and files read in the reasoning. Raw task records are left out.
+
 ## 0.4.0
 
 - Notes which model answered, in the reasoning of the first reply and wherever it changes.

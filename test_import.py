@@ -294,7 +294,10 @@ class TestImport(unittest.TestCase):
     def test_cloud_tasks_and_group_chats(self):
         task = dict(id='sample-task', title='Example', turns=[
             dict(id='a',role='user',input_items=[dict(role='user',content=[dict(text='Test')])]),
-            dict(id='b',role='assistant',previous_turn_id='a',output_items=[dict(output_diff={'diff':'sample patch'})])])
+            dict(id='b',role='assistant',previous_turn_id='a',branch='fix/sample',custom_instructions='private rules',output_items=[
+                dict(type='message',role='assistant',content=[dict(content_type='text',text='Summary of the change')]),
+                dict(type='partial_repo_snapshot',files=[dict(path='src/app.py',line_range_contents=[dict(secret='file body')])]),
+                dict(type='pr',pr_title='Fix sample',pr_message='Why it changed',output_diff={'diff':'sample patch','files_modified':1,'lines_added':2,'lines_removed':0,'repo_id':'r'})])])
         raw = archive({'codex.json':[task],'group_chats.json':{'chats':[{},{}]}})
         stage,_ = self.planned(raw)
         self.assertEqual(list(api.memory_items(stage)),[])
@@ -304,8 +307,21 @@ class TestImport(unittest.TestCase):
         self.call('discard')
         (sid,source,title,_,origin), = self.rows()
         self.assertEqual((source,title,origin),('codex-cloud','[Undated] Example',None))
-        self.assertIn('sample patch',self.rows('select content from messages order by id desc')[0][0])
+        (body,notes), = self.rows("select content,reasoning from messages where role='assistant'")
+        self.assertEqual(body,'Summary of the change\n\n**Pull request: Fix sample**\n\nWhy it changed\n\n1 files changed, 2 lines added, 0 lines removed\n\n```diff\nsample patch\n```')
+        self.assertEqual(notes,'Branch: fix/sample\n\nFiles read:\n- src/app.py')
+        self.assertEqual(self.rows("select count(*) from messages where content like '%file body%' or content like '%private rules%' or content like '%Archived%' or content like '%repo_id%'"),[(0,)])
         time.sleep(1.1)
+        self.assertEqual(self.preview(raw)['counts']['existing'],1)
+        self.call('discard')
+        stamps = self.rows('select timestamp from messages order by id')
+        lines = (self.home/'conversation-importer'/'manifest.jsonl').read_text().splitlines()
+        (self.home/'conversation-importer'/'manifest.jsonl').write_text('\n'.join(json.dumps({**json.loads(l),'fingerprint':'older'}) for l in lines)+'\n')
+        again = self.preview(raw)
+        self.assertEqual(again['counts']['changed'],1)
+        self.assertEqual(self.commit(again,update=True)['result']['updated'],1)
+        self.call('discard')
+        self.assertEqual(self.rows('select timestamp from messages where active=1 order by id'),stamps)
         self.assertEqual(self.preview(raw)['counts']['existing'],1)
         self.call('discard')
 

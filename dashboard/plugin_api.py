@@ -302,22 +302,35 @@ def cloud_task(cid, task):
         if role not in ('user','assistant') or (not messages and role!='user'):
             raise ValueError('unsupported Cloud role order')
         blocks = turn.get('input_items' if role=='user' else 'output_items') or []
-        lines = []
+        lines, notes = [], []
         for item in blocks:
+            if not isinstance(item, dict):
+                continue
             parts = item.get('content')
-            if isinstance(parts,list) and parts and all(isinstance(p,dict) and isinstance(p.get('text'),str) for p in parts) and item.get('role')==role:
-                lines.extend(p['text'] for p in parts)
-            else:
-                lines.append('[Archived Codex item] '+dump(item))
-        if turn.get('custom_instructions'):
-            lines.append('[Archived instructions] '+dump(turn['custom_instructions']))
-        text = '\n\n'.join(lines) or '[Empty turn]'
+            if isinstance(parts,list) and item.get('role')==role:
+                lines.extend(p['text'] for p in parts if isinstance(p,dict) and isinstance(p.get('text'),str) and p['text'].strip())
+            elif item.get('type')=='pr':
+                change = item.get('output_diff') if isinstance(item.get('output_diff'), dict) else {}
+                head = '**Pull request: '+str(item.get('pr_title') or change.get('commit_message') or 'changes')+'**'
+                stats = [f"{change[k]} {label}" for k,label in (('files_modified','files changed'),('lines_added','lines added'),('lines_removed','lines removed')) if isinstance(change.get(k), int)]
+                diff = change.get('diff') if isinstance(change.get('diff'), str) else ''
+                lines.extend(x for x in (head, str(item.get('pr_message') or '').strip(), ', '.join(stats),
+                                         fenced(diff if len(diff)<=60000 else diff[:60000]+'\n… (diff shortened)', 'diff') if diff.strip() else '') if x)
+            elif item.get('type')=='partial_repo_snapshot':
+                paths = [f['path'] for f in item.get('files') or [] if isinstance(f, dict) and isinstance(f.get('path'), str)]
+                if paths:
+                    notes.append('Files read:\n'+'\n'.join('- '+p for p in dict.fromkeys(paths)))
+        if role=='assistant':
+            notes[:0] = [f'{label}: {turn[k]}' for k,label in (('branch','Branch'),('pull_request_status','Pull request status')) if isinstance(turn.get(k), str) and turn[k].strip()]
+        text = '\n\n'.join(lines) or '[No text in this turn]'
         if messages and messages[-1]['role']==role:
             messages[-1]['content']+='\n\n'+text
         else:
             messages.append(dict(role=role,timestamp=stamp,content=text))
+        if notes:
+            messages[-1]['reasoning'] = '\n\n'.join(x for x in (messages[-1].get('reasoning'), *notes) if x)
     origin = dict(tool='codex-cloud',original_id=cid,foreign_session_id='codex-cloud:'+cid,
-                  fingerprint=digest(task),stamps=stamps,undated=not base)
+                  fingerprint=digest([task,'readable']),stamps=stamps,undated=not base)
     title = ('' if base else '[Undated] ')+(task.get('title') or 'Codex Cloud task')
     yield dict(source='codex-cloud',title=title,origin=origin,started_at=start,
                ended_at=max(t for _,t in stamps),end_reason='imported',messages=messages,lineage=[],files=[])
@@ -802,7 +815,7 @@ def attach(store, sid, planned, files, counts):
     counts['unattached'] += sum(len(lines) for index, lines in wanted.items() if index not in done)
 
 
-def refresh(store, sid, row, files, counts):
+def refresh(store, sid, row, files, counts, undated=False):
     """Replace a session imported earlier with the version in this export.
 
     Only when the Hermes copy is still exactly an import: never reopened, no tool activity and
@@ -814,6 +827,10 @@ def refresh(store, sid, row, files, counts):
             or any(m.tool_calls or m.role not in ('user','assistant') or m.timestamp>saved.ended_at for m in stored)):
         counts['kept'] += 1
         return False
+    if undated:
+        # The export gives no date, so keep the one the session already has.
+        for m in row['messages']:
+            m['timestamp'] = saved.started_at
     for index, entry in files:
         row['messages'][index]['content'] += '\n'+reference(entry, row['messages'][index]['role'])
     store.messages.replace_transcript(sid, [NewMessage(role=m['role'], content=m['content'], timestamp=m['timestamp'], reasoning=m.get('reasoning'))
@@ -908,7 +925,7 @@ def apply_batch(home, stage, archive=None, report=None, update=False):
             row.pop('lineage', None)
             if status=='changed':
                 sid = located(found, origin)
-                if refresh(store, sid, row, files, counts):
+                if refresh(store, sid, row, files, counts, origin.get('undated')):
                     record(home, [dict(kind='session', session=sid, title=row['title'], started_at=row['started_at'],
                                        imported_at=time.time(), files=[entry for _,entry in files], **origin)])
                     counts['files'] += len(files)
