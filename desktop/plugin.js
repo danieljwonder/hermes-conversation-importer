@@ -12,7 +12,7 @@ const size = n=>n>=1048576?`${Math.round(n/1048576)} MB`:`${Math.ceil((n||0)/102
 const plural = (n,one,many)=>`${num(n)} ${n===1?one:many}`
 const month = t=>new Date(1000*t).toLocaleDateString(undefined,{month:'short',year:'numeric'})
 const NAMES = {chatgpt:'ChatGPT',claude:'Claude','codex-cloud':'Codex Cloud'}
-const STATUS = {new:'New',existing:'Already in Hermes',unrecorded:'Already in Hermes',legacy:'Already in Hermes',changed:'Changed since import',duplicate:'Duplicate copy',oversized:'Too large'}
+const STATUS = {new:'New',existing:'Already in Hermes',unrecorded:'Already in Hermes',legacy:'Already in Hermes',changed:'Newer version here',older:'Hermes has a newer version',duplicate:'Duplicate copy',oversized:'Too large'}
 
 function Button({label,onClick,disabled=false,primary=false}){
   return h(UiButton,{type:'button',variant:primary?'default':'outline',onClick,disabled,style:{padding:'9px 16px',fontSize:13}},label)
@@ -94,7 +94,7 @@ function App({ctx}){
   }
 
   const c=job?.counts||{}, r=job?.result||{}, progress=job?.progress
-  const canFiles=!!c.files_present, fresh=c.new||0, here=(c.existing||0)+(c.unrecorded||0)+(c.legacy||0)
+  const canFiles=!!c.files_present, fresh=c.new||0, here=(c.existing||0)+(c.unrecorded||0)+(c.legacy||0)+(c.older||0)
   const changed=c.changed||0, renew=update&&changed>0
   const withFiles=files&&canFiles, go=fresh>0||(c.unrecorded||0)>0||withFiles||renew
   const sources=['chatgpt','claude','codex-cloud'].filter(k=>c['new_'+k]).map(k=>`${num(c['new_'+k])} from ${NAMES[k]}`)
@@ -102,6 +102,7 @@ function App({ctx}){
     c.duplicate&&`${plural(c.duplicate,'copy','copies')} of a conversation that add nothing new`,
     c.group_chats&&`${plural(c.group_chats,'group chat','group chats')}: not supported yet`,
     c.oversized&&`${plural(c.oversized,'conversation','conversations')} too large for one Hermes session`,
+    c.older&&`${plural(c.older,'conversation','conversations')} where Hermes already has a newer version than this export: left as ${c.older===1?'it is':'they are'}`,
     !renew&&changed&&`${plural(changed,'conversation','conversations')} with a newer version in this export: your Hermes copy is kept unless you choose to update`,
     c.files_missing&&`${plural(c.files_missing,'attachment','attachments')} that the export refers to but does not contain`,
     c.files_unreferenced&&`${plural(c.files_unreferenced,'file','files')} in the ZIP that no conversation uses, such as your ChatGPT library`,

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.2
+
+- An export that is older than the copy in Hermes no longer offers to update that conversation. It is counted as "Hermes has a newer version" and left alone.
+
 ## 0.4.1
 
 - Codex Cloud tasks read like the rest: the reply text, each pull request with its summary and diff, and the branch and files read in the reasoning. Raw task records are left out.

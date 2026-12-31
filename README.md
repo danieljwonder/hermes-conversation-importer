@@ -59,7 +59,7 @@ An import can be repeated safely. Sessions already in Hermes are skipped. They a
 ## What the counts mean
 
 - **New:** sessions that will be written, including alternate branches. A title already in use gets a short suffix. Titles longer than Hermes allows are shortened; the full title is kept in the manifest.
-- **Existing:** already in this profile with the same content. **Changed:** already in this profile, but the export holds a different version. Left alone unless you tick the update option. **Legacy:** imported earlier by another tool under the bare conversation ID. Never written or edited.
+- **Existing:** already in this profile with the same content. **Changed:** already in this profile, but the export holds a different version. Left alone unless you tick the update option. **Older:** already in this profile, and the copy in Hermes ends later than the one in this export. Never written or edited, so an old export cannot roll a conversation back. **Legacy:** imported earlier by another tool under the bare conversation ID. Never written or edited.
 - **Unrecorded:** already in this profile, but missing from the manifest. Importing writes the missing manifest entry and leaves the session alone.
 - **Duplicate:** another copy of a ChatGPT conversation that adds no visible message or file to the sessions being imported. Copies are grouped by their first visible message. Differences in hidden metadata or ordering alone do not make a copy distinct.
 - **Oversized:** above Hermes's import limit for a single session. Not written.

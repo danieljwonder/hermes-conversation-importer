@@ -475,6 +475,14 @@ def record(home, entries):
         os.fsync(out.fileno())
 
 
+def latest(item):
+    """When the last message of a recorded or planned import was written, or None."""
+    try:
+        return max(float(t) for _,t in item.get('stamps') or [])
+    except (TypeError, ValueError):
+        return None
+
+
 def known(home):
     """What this profile already holds, read through the storage interface.
 
@@ -501,13 +509,13 @@ def known(home):
                 item = (row.origin or {}).get('imported_from') or {}
                 tool = item.get('tool') if item.get('tool') in SOURCES else row.source
                 if item.get('foreign_session_id') and tool in SOURCES:
-                    table[tool, item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=row.session_id)
+                    table[tool, item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=row.session_id, latest=latest(item))
                 match = OWN_ID.fullmatch(row.session_id)
                 if match:
                     own[match[1]] = row.session_id
     for item in manifest(home):
         if item.get('kind')=='session' and item.get('session') in present:
-            table[item['tool'], item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=item['session'], recorded=True)
+            table[item['tool'], item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=item['session'], recorded=True, latest=latest(item))
     return table, own
 
 
@@ -515,7 +523,11 @@ def state(found, o):
     table, own = found
     hit = table.get((o['tool'], o['foreign_session_id']))
     if hit:
-        return 'existing' if hit['fingerprint']==o['fingerprint'] else 'changed'
+        if hit['fingerprint']==o['fingerprint']:
+            return 'existing'
+        # An export older than the copy in Hermes must not roll a conversation back.
+        mine, theirs = hit.get('latest'), latest(o)
+        return 'older' if mine is not None and theirs is not None and theirs<mine and not o.get('undated') else 'changed'
     if suffix(o) in own:
         return 'unrecorded'
     if (o['tool'], o['original_id']) in table:

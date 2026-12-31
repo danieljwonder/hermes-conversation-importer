@@ -513,3 +513,8 @@ class TestImport(unittest.TestCase):
         relabelled = self.preview(export(True))['counts']
         self.assertEqual((relabelled.get('new'),relabelled.get('existing'),relabelled.get('changed')),(None,1,1))
         self.call('discard')
+        stale = self.preview(export())
+        self.assertEqual((stale['counts'].get('older'),stale['counts'].get('existing'),stale['counts'].get('changed'),stale['counts'].get('new')),(1,1,None,None))
+        self.call('commit',409,confirm='IMPORT',approval=stale['approval'],update=True)
+        self.assertEqual(text(ids['one']),['First one','Reply','A later question'])
+        self.call('discard')
