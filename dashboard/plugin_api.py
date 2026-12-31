@@ -222,6 +222,16 @@ def render(m, source):
         return 'assistant', '', '\n\n'.join(x for x in (thinking(value.get('thoughts')), searched(meta)) if x)
     if role=='assistant' and target=='python' and text.strip():
         return 'assistant', fenced(text, 'python'), ''
+    if role=='assistant' and target=='bio':
+        note = ' '.join((text or ''.join(p for p in value.get('parts') or [] if isinstance(p, str))).split())
+        return 'assistant', ('> Saved to memory: '+(note if len(note)<=400 else note[:400]+'…')) if note else '', ''
+    if role=='assistant' and isinstance(target, str) and target.startswith('dalle'):
+        try:
+            asked = json.loads(text or ''.join(p for p in value.get('parts') or [] if isinstance(p, str)))
+            prompts = [p for p in [asked.get('prompt')]+list(asked.get('prompts') or []) if isinstance(p, str) and p.strip()]
+        except (ValueError, AttributeError, TypeError):
+            prompts = []
+        return 'assistant', '', '\n\n'.join('Image prompt: '+p.strip() for p in prompts)
     if role=='assistant' and target=='canmore.create_textdoc':
         try:
             doc = json.loads(''.join(p for p in value.get('parts') or [] if isinstance(p, str)) or text)
@@ -365,6 +375,7 @@ def branches(source, cid, c):
             continue
         messages, stamps, lineage, preamble, files = [], [], [], [], []
         thought = ''
+        model = None
         stamp = base
         for mid,m in reversed(chain):
             stamp = epoch(m.get('create_time') or m.get('created_at')) or stamp
@@ -372,6 +383,11 @@ def branches(source, cid, c):
                 raise ValueError('undated thread')
             role,text,reason = render(m,source)
             stamps.append([mid,stamp])
+            slug = source=='chatgpt' and m['author']['role']=='assistant' and (m.get('metadata') or {}).get('model_slug')
+            if slug and text and slug!=model and isinstance(slug, str):
+                # Noted on the first reply and wherever the model changes, not on every reply.
+                reason = '\n\n'.join(x for x in ('Model: '+slug, reason) if x)
+                model = slug
             if source=="chatgpt" and m["author"]["role"] in ("user","assistant") and not (m.get("metadata") or {}).get("is_visually_hidden_from_conversation"):
                 lineage.append(digest([m.get("id") or mid, role, m.get("content")]))
             if not messages and source=='chatgpt' and (m['author']['role']=='system' or (m.get('metadata') or {}).get('is_visually_hidden_from_conversation')):

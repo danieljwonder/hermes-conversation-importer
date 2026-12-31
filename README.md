@@ -23,6 +23,9 @@ Plan on the ZIP being gone one day. Anything this plugin does not carry across i
 | Web citations | Yes, as ordinary links in the reply |
 | Model reasoning summaries | Yes, as the reply's reasoning, not in its text |
 | Web pages a search returned | Yes, as a list of links in the reply's reasoning (first 100 per reply) |
+| Which model answered | Yes, noted in the reasoning of the first reply and wherever the model changes. The session's own model setting is left alone, so resuming a chat uses your Hermes model |
+| Memory updates | Yes, as a "Saved to memory" line in the reply |
+| Image generation prompts | Yes, in the reasoning of the reply that carries the picture |
 | Code the assistant ran, its output, and canvas documents | Yes, as code blocks and text in the reply. Never as live tool calls |
 | Voice messages | The transcript, plus the audio file if you include files |
 | Search calls, fetched web pages, memory writes, custom instructions and other internal records | No. The transcript holds what you saw in the chat |
@@ -63,6 +66,12 @@ An import can be repeated safely. Sessions already in Hermes are skipped. They a
 - **Empty:** no importable path. No placeholder session is written.
 
 A chat you deleted in Hermes stays deleted. The preview shows it as new, Hermes refuses it at import, and the result reports it as refused. Other sessions are unaffected.
+
+## Upgrading and rolling back
+
+Each release is tagged (`v0.3.1`, `v0.4.0`, ...). A newer release can render conversations differently. When it does, the preview reports chats you imported earlier as having a newer version, and the update option rewrites them in place.
+
+To go back: install the earlier tag with `hermes plugins install <repo> --ref <commit> --force`, restart Hermes, and run the same export through the update option again. The earlier release sees its own rendering as the newer version and restores it. Every update also takes a full backup of the session database first, listed under `conversation-importer/backups/`.
 
 ## Where things are stored
 

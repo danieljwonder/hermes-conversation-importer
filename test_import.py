@@ -418,6 +418,8 @@ class TestImport(unittest.TestCase):
                      items=[dict(url='https://example.org/a',refs=[dict(turn_index=7,ref_type='view',ref_index=0)])]),
                 dict(type='sources_footnote',sources=[dict(title='x',url='https://example.org/a')])]
         def message(mid,role,content,parent,when,recipient='all',**meta):
+            if role=='assistant':
+                meta.setdefault('model_slug','model-a' if when<1700000007 else 'model-b')
             return dict(parent=parent,message=dict(id=mid,author=dict(role=role),content=content,create_time=when,recipient=recipient,metadata=meta))
         text = lambda *parts: dict(content_type='text',parts=list(parts))
         graph = {
@@ -435,16 +437,19 @@ class TestImport(unittest.TestCase):
             'h':message('h','assistant',dict(content_type='code',language='unknown',text='print(2+2)'),'g',1700000007,recipient='python'),
             'i':message('i','tool',dict(content_type='execution_output',text='4'),'h',1700000008),
             'j':message('j','assistant',text('{"name":"plan","type":"document","content":"# Plan"}'),'i',1700000009,recipient='canmore.create_textdoc'),
-            'k':message('k','tool',dict(content_type='multimodal_text',parts=[dict(content_type='image_asset_pointer',asset_pointer='file-service://file-drawn1')]),'j',1700000010),
+            'j2':message('j2','assistant',text('User prefers   oak shelves.'),'j',1700000009.2,recipient='bio'),
+            'j3':message('j3','assistant',dict(content_type='code',language='json',text='{"prompt":"An oak shelf, studio light","size":"1024x1024"}'),'j2',1700000009.4,recipient='dalle.text2im'),
+            'k':message('k','tool',dict(content_type='multimodal_text',parts=[dict(content_type='image_asset_pointer',asset_pointer='file-service://file-drawn1')]),'j3',1700000010),
             'l':message('l','assistant',text('Done'),'k',1700000011)}
         row, = api.branches('chatgpt','tidy',dict(title='Tidy',create_time=1700000000,mapping=graph,current_node='l'))
         user, reply, voice, last = row['messages']
         self.assertEqual((user['content'],voice['content']),('Find a shelf','And in oak?'))
         self.assertEqual(reply['content'],'Try Billy. ([example.org](https://example.org/a))([example.org](https://example.org/a))')
-        self.assertEqual(reply['reasoning'],'Comparing sizes\n\nDepth matters.\n\nSearched 2 web pages:\n- [Shelf guide](https://example.org/a)\n- [example.org](https://example.org/b)')
-        self.assertEqual(last['content'],'```python\nprint(2+2)\n```\n\n```\n4\n```\n\n**plan**\n\n# Plan\n\n[Image]\n\nDone')
+        self.assertEqual(reply['reasoning'],'Comparing sizes\n\nDepth matters.\n\nModel: model-a\n\nSearched 2 web pages:\n- [Shelf guide](https://example.org/a)\n- [example.org](https://example.org/b)')
+        self.assertEqual(last['content'],'```python\nprint(2+2)\n```\n\n```\n4\n```\n\n**plan**\n\n# Plan\n\n> Saved to memory: User prefers oak shelves.\n\n[Image]\n\nDone')
+        self.assertEqual(last['reasoning'],'Model: model-b\n\nImage prompt: An oak shelf, studio light')
         self.assertEqual(sorted(k for _,k,_ in row['files']),['file-drawn1','file_voice1'])
-        self.assertEqual(len(row['origin']['stamps']),12)
+        self.assertEqual(len(row['origin']['stamps']),14)
         blob = json.dumps(row['messages'])
         for junk in ('content_type','Historical','page dump','page text','javascript:','search(','Worked for','\\ue2','turn7','utm_source'):
             self.assertNotIn(junk,blob)
@@ -457,7 +462,7 @@ class TestImport(unittest.TestCase):
         raw = archive({'conversations.json':[dict(id='tidy',title='Tidy',create_time=1700000000,mapping=graph,current_node='l')]})
         self.commit(self.preview(raw))
         self.call('discard')
-        self.assertEqual(self.rows("select substr(reasoning,1,31) from messages where reasoning is not null"),[('Comparing sizes\n\nDepth matters.',)])
+        self.assertEqual(self.rows("select substr(reasoning,1,31) from messages where reasoning is not null order by timestamp"),[('Comparing sizes\n\nDepth matters.',),('Model: model-b\n\nImage prompt: A',)])
     def test_changed_conversations_can_be_updated(self):
         def export(extra=False):
             def chat(cid):

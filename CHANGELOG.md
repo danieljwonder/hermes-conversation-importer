@@ -1,0 +1,23 @@
+# Changelog
+
+## 0.4.0
+
+- Notes which model answered, in the reasoning of the first reply and wherever it changes.
+- Shows ChatGPT memory updates as a "Saved to memory" line.
+- Keeps image generation prompts in the reasoning of the reply that carries the picture.
+
+## 0.3.1
+
+- Lists the web pages a search returned in the reply's reasoning.
+
+## 0.3.0
+
+- Transcripts hold what you saw in the chat: prose, links, code and its output. Raw export records are left out.
+- Guided import flow with progress. The typed confirmation is gone.
+- Conversations imported earlier can be updated in place.
+- Recognises imported chats that Hermes has relabelled after they were opened.
+
+## 0.2.0
+
+- Writes through the documented storage interface, keeping original dates.
+- Codex Cloud tasks, alternate branches, optional attachment files, provenance manifest.
