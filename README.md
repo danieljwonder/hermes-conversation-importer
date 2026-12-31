@@ -1,12 +1,42 @@
 # Conversation Importer
 
-Import ChatGPT, Codex Cloud and Claude conversation exports into Hermes as native sessions, with their original dates. You upload the export ZIP in Hermes Desktop, review a preview, then import. This is a community plugin, not a first-party import utility.
+Years of your thinking are sitting in ChatGPT and Claude. Conversation Importer brings them into Hermes, so your history lives in one place that you control.
 
-![The review screen before an import](docs/screenshots/review.png)
+Upload the official export ZIP in Hermes Desktop, check what will come across, and import. Each conversation becomes an ordinary Hermes session under its original date: searchable, readable, and ready to pick up again with whichever model you use now.
+
+![The review screen: nine conversations ready to import](docs/screenshots/review.png)
+
+## What you get
+
+- **Your history, on its real dates.** A chat from March 2023 sits in March 2023, not on the day you imported it.
+- **Chats that read like chats.** The transcript holds what you saw: your messages, the replies, links and code. Reasoning summaries, the web pages a search returned and which model answered are tucked under the reply's reasoning.
+- **Pictures and files, inline.** Optionally bring the images, PDFs and audio from a ChatGPT export, shown with the messages they were sent in.
+- **Every version you wrote.** Edited prompts and regenerated replies come across as their own sessions, so nothing you explored is lost.
+- **Codex Cloud tasks.** Each one becomes a readable conversation with its pull requests and diffs.
+- **Safe to run again.** A later export adds only what is new. It can update chats you imported before, never rolls one back to an older copy, and leaves alone any chat you have continued in Hermes.
+- **A backup first.** Your Hermes history is copied before anything is written, and the export goes only to your own Hermes server.
 
 ![The finish screen after an import](docs/screenshots/finish.png)
 
-The screenshots use made-up example conversations.
+## Look back on it with On This Day
+
+Once your history is in Hermes, it is worth revisiting. I also built [On This Day](https://github.com/danieljwonder/hermes-on-this-day), a free companion plugin that shows the conversations you had on today's date in earlier years. Imported chats appear there on the right days, next to your Hermes ones.
+
+You don't need it to import. It is simply a good reason to.
+
+## Get started
+
+1. Request your data export from ChatGPT or Claude in that product's settings, and download the ZIP when it arrives.
+2. Install the plugin and restart Hermes:
+
+   ```bash
+   hermes plugins install danieljwonder/hermes-conversation-importer --enable
+   ```
+
+3. Open **Conversation Importer** from the sidebar in Hermes Desktop and drop in the ZIP.
+4. Review what will come across, choose whether to include pictures and files, and import.
+
+Needs Hermes 1.1.1 or later. The rest of this page is the detail: exactly what transfers, where things are stored and what the plugin touches.
 
 ## Which importer should I use?
 
@@ -47,11 +77,13 @@ Claude exports contain attachment text but not the files, so the files option ap
 
 ## Before you start
 
+This is a community plugin. It is not affiliated with OpenAI or Anthropic, and it is not a first-party Hermes import tool.
+
 Use a trusted single-user Hermes on a secure connection. The plugin sends the entire ZIP to the connected Hermes server, including files it does not import. Temporary copies, the manifest, copied attachments and the session backup are private files, not separately encrypted. Do not install this on a shared or untrusted host. Review the privacy implications before importing work accounts into a personal profile.
 
 Requires Hermes Agent 1.1.1 or later with the default SQLite session store. Tested on 1.1.1. Update the Desktop and server halves together. The plugin adds no agent-facing tools or hooks.
 
-## Desktop workflow
+## The import, step by step
 
 1. Install the repository using Hermes Plugins on the target profile and enable it. For a remote connection, install the Desktop half on the client as well. If needed, put `desktop/plugin.js` in the app-level `desktop-plugins/conversation-importer/` directory. Reload Desktop plugins and enable Conversation Importer.
 2. Open **Conversation Importer** and select an export ZIP. Each platform shares one history across accounts in the current profile. No account label is stored.
@@ -88,7 +120,7 @@ All paths are under the Hermes profile home.
 - **Sessions:** in the Hermes session store, written through Hermes's own session importer. They remain if you remove this plugin.
 - **`conversation-importer/manifest.jsonl`:** one line per imported session with the platform, original conversation and branch IDs, original title, content fingerprint, hidden opening context, source message IDs with their timestamps, and any copied files. The import is not reported as complete unless this is written. If the file is lost, nothing is re-imported, because a session's ID is derived from its platform and original ID, but that detail is gone. Back it up with the profile.
 - **`images/conversation-importer/` and `attachments/conversation-importer/`:** copied attachment files, when you choose that option. Pictures (PNG, JPEG, GIF, WebP, BMP, checked by content) go under `images/`, everything else under `attachments/`. These are the folders Hermes keeps chat media in and serves to its apps. Files are stored once per content hash under their original names, so branches share one copy. Files are copied only. They are never opened, converted or run.
-- **How files show up in a chat:** in new sessions, the message that carried a file gets one reference line per file, in the forms Hermes writes itself: `@image:<path>` for a picture you sent, `MEDIA:<path>` for other files and for anything in a reply. Hermes Desktop shows these with the message. The lines are text. Resuming an imported chat does not send the files to the model. Sessions already in Hermes are not edited; their files are copied and listed in the manifest only.
+- **How files show up in a chat:** in new sessions, the message that carried a file gets one reference line per file, in the forms Hermes writes itself: `@image:<path>` for a picture you sent, `MEDIA:<path>` for other files and for anything in a reply. Hermes Desktop shows these with the message. The lines are text. Resuming an imported chat does not send the files to the model. Sessions already in Hermes get their files when you tick the update option.
 - **`conversation-importer/backups/`:** a full copy of the session database taken before new sessions are written. A failed backup blocks the import. Protect backups like the profile itself. Restoring one also discards unrelated later changes. Remove old backups yourself.
 
 ## How it writes, and one limitation
@@ -119,3 +151,5 @@ hermes plugins validate .
 ```
 
 Tests use synthetic data, disposable profiles and a loopback test receiver. They do not exercise the Electron loader or submit to a real memory service.
+
+The screenshots show example conversations. MIT licensed.
