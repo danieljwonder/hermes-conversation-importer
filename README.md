@@ -20,7 +20,11 @@ Plan on the ZIP being gone one day. Anything this plugin does not carry across i
 | Original session and message dates | Yes |
 | Edited prompts and regenerated replies | Yes. Each alternate branch is a separate, complete session. Shared earlier messages repeat in each branch |
 | Codex Cloud tasks, including code and diffs | Yes, as inert text. Tasks with no date are titled `[Undated]` and sorted by import time |
-| Tool records, citations and attachment metadata | Yes, as inert text inside the message. Never as live tool calls |
+| Web citations | Yes, as ordinary links in the reply |
+| Model reasoning summaries | Yes, as the reply's reasoning, not in its text |
+| Code the assistant ran, its output, and canvas documents | Yes, as code blocks and text in the reply. Never as live tool calls |
+| Voice messages | The transcript, plus the audio file if you include files |
+| Search calls, fetched web pages, memory writes, custom instructions and other internal records | No. The transcript holds what you saw in the chat |
 | Attachment files (images, PDFs, audio) | Optional. Off by default. Shown with the message in new sessions. See below |
 | Hidden opening context, original IDs, branch grouping, per-message source IDs | In the import manifest, not in the session |
 | Copies of a conversation that add no visible message or file | No. Counted as **duplicate** |
@@ -41,17 +45,17 @@ Requires Hermes Agent 1.1.1 or later with the default SQLite session store. Test
 
 1. Install the repository using Hermes Plugins on the target profile and enable it. For a remote connection, install the Desktop half on the client as well. If needed, put `desktop/plugin.js` in the app-level `desktop-plugins/conversation-importer/` directory. Reload Desktop plugins and enable Conversation Importer.
 2. Open **Conversation Importer** and select an export ZIP. Each platform shares one history across accounts in the current profile. No account label is stored.
-3. **Preview archive** transfers the ZIP in chunks and compares it with what the profile already holds. Nothing is written. Keep the tab open. Review the counts and the "Not transferred" list.
-4. Optionally tick **Also copy attachment files**.
-5. Type `IMPORT` and select the import button. Do this with the profile idle.
-6. **Clear staging** removes the temporary upload and preview. Abandoned jobs are swept after an hour of inactivity while the process runs. A hard shutdown can leave temporary files behind.
+3. **Continue** sends the ZIP to your Hermes server in chunks and compares it with what the profile already holds. Nothing is written. Keep the page open.
+4. The review screen shows how many conversations are new, the period they cover and how many are already in Hermes. "What will not come across" lists everything left behind, with counts. You can browse the conversations if you want to.
+5. Optionally tick **Include pictures and files**. If the export holds a newer version of a conversation you imported before, you can also tick **Update conversations already in Hermes**. Then select **Import**. Do this with the profile idle. The page shows each stage as it runs: backup, files, conversations.
+6. When the import is verified, the uploaded ZIP and preview are removed from the server. **Cancel** on the review screen does the same. Abandoned uploads are swept after an hour of inactivity while the process runs. A hard shutdown can leave temporary files behind.
 
-An import can be repeated safely. Sessions already in Hermes are skipped, never overwritten. If an import is interrupted, some sessions may already be written. Preview the ZIP again to see the current state, then import the rest.
+An import can be repeated safely. Sessions already in Hermes are skipped. They are only replaced if you tick the update option, and then only if you have not continued the chat in Hermes: the session keeps its id and dates, and its transcript is replaced with the version in the export. If an import is interrupted, some sessions may already be written. Start again with the same ZIP to import the rest.
 
 ## What the counts mean
 
 - **New:** sessions that will be written, including alternate branches. A title already in use gets a short suffix. Titles longer than Hermes allows are shortened; the full title is kept in the manifest.
-- **Existing:** already in this profile with the same content. **Changed:** already in this profile, but the export now differs. **Legacy:** imported earlier by another tool under the bare conversation ID. None of these are written or edited.
+- **Existing:** already in this profile with the same content. **Changed:** already in this profile, but the export holds a different version. Left alone unless you tick the update option. **Legacy:** imported earlier by another tool under the bare conversation ID. Never written or edited.
 - **Unrecorded:** already in this profile, but missing from the manifest. Importing writes the missing manifest entry and leaves the session alone.
 - **Duplicate:** another copy of a ChatGPT conversation that adds no visible message or file to the sessions being imported. Copies are grouped by their first visible message. Differences in hidden metadata or ordering alone do not make a copy distinct.
 - **Oversized:** above Hermes's import limit for a single session. Not written.
@@ -77,7 +81,7 @@ The reader handles `conversations.json`, numbered shards, some aggregate wrapper
 
 ## Optional memory submission
 
-Off by default. Requires a separate `SEND` confirmation. Sends visible conversation text from new ChatGPT and Claude sessions to a loopback Hindsight service on port 8888, bank `hermes`. Messages carry individual timestamps and are grouped by UTC day within each path, splitting long threads between messages. Each document is dated to its first included message. Shared messages are sent once per preview, not once per branch. Codex Cloud, hidden context, tool records and attachment files are excluded. Historical content can influence current observations through consolidation. Only use it if that service and its downstream model providers are trusted. Receipts beside the backup contain operation IDs. Submission is not proof of completed retention. Errors stop submission but do not undo the import. Restoring a session backup does not remove these memories.
+Off by default, behind its own tick-box. Sends visible conversation text from new ChatGPT and Claude sessions to a loopback Hindsight service on port 8888, bank `hermes`. Messages carry individual timestamps and are grouped by UTC day within each path, splitting long threads between messages. Each document is dated to its first included message. Shared messages are sent once per preview, not once per branch. Codex Cloud, hidden context, tool records and attachment files are excluded. Historical content can influence current observations through consolidation. Only use it if that service and its downstream model providers are trusted. Receipts beside the backup contain operation IDs. Submission is not proof of completed retention. Errors stop submission but do not undo the import. Restoring a session backup does not remove these memories.
 
 ## Disclosures
 

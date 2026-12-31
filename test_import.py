@@ -115,7 +115,6 @@ class TestImport(unittest.TestCase):
         self.assertEqual(ready['counts']['new'],3)
         self.assertEqual(ready['counts']['branches'],1)
         self.call('commit',409,confirm='IMPORT',approval='wrong')
-        self.call('commit',409,confirm='IMPORT',approval=ready['approval'],memory=True)
         with patch.object(api,'retain',side_effect=AssertionError) as memory:
             done=self.commit(ready)
             memory.assert_not_called()
@@ -258,7 +257,7 @@ class TestImport(unittest.TestCase):
         o=row['origin']
         self.assertEqual(api.state(({('chatgpt',o['foreign_session_id']):dict(fingerprint='old',session='x')},{}),o),'changed')
         self.assertEqual(api.state(({('chatgpt','sample'):dict(fingerprint=None,session='x')},{}),o),'legacy')
-        self.assertEqual(api.state(({},{('chatgpt',api.suffix(o)):'x'}),o),'unrecorded')
+        self.assertEqual(api.state(({},{api.suffix(o):'x'}),o),'unrecorded')
         self.assertEqual(api.session_id(o,1700000000),'20231114_221320_'+api.suffix(o))
         self.assertEqual(api.session_id(o,1700000000)[-24:],api.session_id(o,5)[-24:])
 
@@ -413,3 +412,81 @@ class TestImport(unittest.TestCase):
         self.assertEqual(api.reference(picture,'user'),'@image:`/data/images/a b.png`')
         self.assertEqual(api.reference(picture,'assistant'),'MEDIA:/data/images/a b.png')
         self.assertEqual(api.reference(dict(path='/data/attachments/n.pdf',picture=False),'user'),'MEDIA:/data/attachments/n.pdf')
+    def test_transcript_is_readable(self):
+        E = lambda kind,*payload: '\ue200'+kind+'\ue202'+'\ue202'.join(payload)+'\ue201'
+        refs = [dict(type='grouped_webpages',alt='([example.org](https://example.org/a?utm_source=chatgpt.com))',
+                     items=[dict(url='https://example.org/a',refs=[dict(turn_index=7,ref_type='view',ref_index=0)])]),
+                dict(type='sources_footnote',sources=[dict(title='x',url='https://example.org/a')])]
+        def message(mid,role,content,parent,when,recipient='all',**meta):
+            return dict(parent=parent,message=dict(id=mid,author=dict(role=role),content=content,create_time=when,recipient=recipient,metadata=meta))
+        text = lambda *parts: dict(content_type='text',parts=list(parts))
+        graph = {
+            'a':message('a','user',text('Find a shelf'),None,1700000000),
+            'b':message('b','assistant',dict(content_type='thoughts',thoughts=[dict(summary='Comparing sizes',content='Depth matters.')]),'a',1700000001),
+            'c':message('c','assistant',dict(content_type='code',language='unknown',text='search("shelf")'),'b',1700000002,recipient='web'),
+            'd':message('d','tool',dict(content_type='tether_quote',url='https://example.org',text='page dump'),'c',1700000003),
+            'e':message('e','assistant',dict(content_type='reasoning_recap',content='Worked for 5s'),'d',1700000004),
+            'f':message('f','assistant',text('Try '+E('entity','["product","Billy","a shelf"]')+'. '+E('cite','turn7view0')+E('genui','{"citation":{"ref":"turn7view0"}}')+E('filecite','turn1file0')),
+                        'e',1700000005,content_references=refs,citations=[dict(x=1)]),
+            'g':message('g','user',dict(content_type='multimodal_text',parts=[dict(content_type='audio_transcription',text='And in oak?',direction='in'),
+                        dict(content_type='real_time_user_audio_video_asset_pointer',audio_asset_pointer=dict(asset_pointer='sediment://file_voice1'))]),'f',1700000006),
+            'h':message('h','assistant',dict(content_type='code',language='unknown',text='print(2+2)'),'g',1700000007,recipient='python'),
+            'i':message('i','tool',dict(content_type='execution_output',text='4'),'h',1700000008),
+            'j':message('j','assistant',text('{"name":"plan","type":"document","content":"# Plan"}'),'i',1700000009,recipient='canmore.create_textdoc'),
+            'k':message('k','tool',dict(content_type='multimodal_text',parts=[dict(content_type='image_asset_pointer',asset_pointer='file-service://file-drawn1')]),'j',1700000010),
+            'l':message('l','assistant',text('Done'),'k',1700000011)}
+        row, = api.branches('chatgpt','tidy',dict(title='Tidy',create_time=1700000000,mapping=graph,current_node='l'))
+        user, reply, voice, last = row['messages']
+        self.assertEqual((user['content'],voice['content']),('Find a shelf','And in oak?'))
+        self.assertEqual(reply['content'],'Try Billy. ([example.org](https://example.org/a))([example.org](https://example.org/a))')
+        self.assertEqual(reply['reasoning'],'Comparing sizes\n\nDepth matters.')
+        self.assertEqual(last['content'],'```python\nprint(2+2)\n```\n\n```\n4\n```\n\n**plan**\n\n# Plan\n\n[Image]\n\nDone')
+        self.assertEqual(sorted(k for _,k,_ in row['files']),['file-drawn1','file_voice1'])
+        self.assertEqual(len(row['origin']['stamps']),12)
+        blob = json.dumps(row['messages'])
+        for junk in ('content_type','Historical','page dump','search(','Worked for','\\ue2','turn7','utm_source'):
+            self.assertNotIn(junk,blob)
+        claude = dict(uuid='c1',name='C',created_at='2024-01-01T00:00:00Z',chat_messages=[
+            dict(uuid='m1',sender='human',text='Hi',created_at='2024-01-01T00:00:00Z',attachments=[dict(file_name='notes.txt',extracted_content='secret body')]),
+            dict(uuid='m2',sender='assistant',parent_message_uuid='m1',created_at='2024-01-01T00:00:05Z',text='Hello',
+                 content=[dict(type='thinking',thinking='Greeting.'),dict(type='tool_use',name='search',input={}),dict(type='text',text='Hello')])])
+        row, = api.branches('claude','c1',claude)
+        self.assertEqual([(m['role'],m['content'],m.get('reasoning')) for m in row['messages']],[('user','Hi\n\n[Attachment: notes.txt]',None),('assistant','Hello','Greeting.')])
+        raw = archive({'conversations.json':[dict(id='tidy',title='Tidy',create_time=1700000000,mapping=graph,current_node='l')]})
+        self.commit(self.preview(raw))
+        self.call('discard')
+        self.assertEqual(self.rows("select reasoning from messages where reasoning is not null"),[('Comparing sizes\n\nDepth matters.',)])
+    def test_changed_conversations_can_be_updated(self):
+        def export(extra=False):
+            def chat(cid):
+                graph = {'a':node('a'+cid,'user','First '+cid,when=1700000000),'b':node('b'+cid,'assistant','Reply','a',when=1700000100)}
+                if extra:
+                    graph['c'] = node('c'+cid,'user','A later question','b',when=1700000200)
+                return dict(id=cid,create_time=1700000000,title=cid,mapping=graph,current_node='c' if extra else 'b')
+            return archive({'conversations.json':[chat('one'),chat('two')]})
+        self.commit(self.preview(export()))
+        self.call('discard')
+        ids = {title:sid for sid,_,title,_,_ in self.rows()}
+        with self.store() as store:
+            store.sessions.reopen(ids['two'])
+            store.messages.append(ids['two'],api.NewMessage(role='user',content='Continued in Hermes',timestamp=1800000000))
+        info = self.preview(export(True))
+        self.assertEqual((info['counts'].get('new'),info['counts']['changed']),(None,2))
+        self.call('commit',409,confirm='IMPORT',approval=info['approval'])
+        r = self.commit(info,update=True)['result']
+        self.assertEqual((r['added'],r['updated'],r['kept']),(0,1,1))
+        self.assertTrue(r['backup'])
+        text = lambda sid: [c for c, in self.rows("select content from messages where session_id='%s' and active=1 order by timestamp"%sid)]
+        self.assertEqual(text(ids['one']),['First one','Reply','A later question'])
+        self.assertEqual(text(ids['two']),['First two','Reply','Continued in Hermes'])
+        self.assertEqual({sid for sid,_,_,_,_ in self.rows()},set(ids.values()))
+        self.call('discard')
+        again = self.preview(export(True))['counts']
+        self.assertEqual((again.get('existing'),again.get('changed')),(1,1))
+        self.call('discard')
+        with closing(sqlite3.connect(self.home/'state.db')) as db:
+            db.execute("update sessions set source='desktop' where id=?",(ids['one'],))
+            db.commit()
+        relabelled = self.preview(export(True))['counts']
+        self.assertEqual((relabelled.get('new'),relabelled.get('existing'),relabelled.get('changed')),(None,1,1))
+        self.call('discard')

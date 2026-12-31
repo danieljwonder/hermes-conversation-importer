@@ -1,20 +1,52 @@
-import {host, useValue, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA} from '@hermes/plugin-sdk'
+import {host, useValue, Button as UiButton, ROUTES_AREA, SIDEBAR_NAV_AREA, PALETTE_AREA} from '@hermes/plugin-sdk'
 import {createElement as h, useEffect, useRef, useState} from 'react'
 
 const path = '/conversation-importer'
 const border = '1px solid var(--ui-stroke-secondary)'
 const muted = {fontSize:13,color:'var(--ui-text-secondary)'}
-const control = {padding:'10px 14px',border,borderRadius:9,color:'inherit',background:'transparent',minHeight:42}
-const line = {display:'flex',alignItems:'center',flexWrap:'wrap',gap:10,margin:'14px 0'}
-function button(label, onClick, disabled=false, primary=false){
-  return h('button',{type:'button',onClick,disabled,style:{...control,opacity:disabled?.45:1,cursor:disabled?'default':'pointer',fontWeight:550,borderColor:primary?'var(--ui-accent)':undefined}},label)
+const row = {display:'flex',alignItems:'center',flexWrap:'wrap',gap:10}
+const card = {border,borderRadius:12,padding:'18px 20px',margin:'18px 0'}
+const big = {fontSize:24,fontWeight:600,lineHeight:1.25,margin:'0 0 6px'}
+const num = n=>(n||0).toLocaleString()
+const size = n=>n>=1048576?`${Math.round(n/1048576)} MB`:`${Math.ceil((n||0)/1024)} KB`
+const plural = (n,one,many)=>`${num(n)} ${n===1?one:many}`
+const month = t=>new Date(1000*t).toLocaleDateString(undefined,{month:'short',year:'numeric'})
+const NAMES = {chatgpt:'ChatGPT',claude:'Claude','codex-cloud':'Codex Cloud'}
+const STATUS = {new:'New',existing:'Already in Hermes',unrecorded:'Already in Hermes',legacy:'Already in Hermes',changed:'Changed since import',duplicate:'Duplicate copy',oversized:'Too large'}
+
+function Button({label,onClick,disabled=false,primary=false}){
+  return h(UiButton,{type:'button',variant:primary?'default':'outline',onClick,disabled,style:{padding:'9px 16px',fontSize:13}},label)
 }
+function Bar({value}){
+  const known=typeof value==='number'
+  return h('div',{role:'progressbar','aria-valuemin':0,'aria-valuemax':100,'aria-valuenow':known?Math.round(100*value):undefined,
+    style:{height:6,borderRadius:3,background:'var(--ui-stroke-secondary)',overflow:'hidden',margin:'10px 0 4px'}},
+    h('div',{style:{height:'100%',borderRadius:3,background:'var(--ui-accent)',width:known?`${Math.max(2,Math.round(100*value))}%`:'35%',
+      transition:'width .4s ease',opacity:known?1:.6}}))
+}
+function Steps({steps,current,progress}){
+  const at=steps.findIndex(s=>s.id===current)
+  return h('div',{style:card,role:'status'},steps.map((s,i)=>{
+    const state=i<at?'done':i===at?'now':'next'
+    const p=state==='now'&&progress&&progress.total?progress.done/progress.total:null
+    return h('div',{key:s.id,style:{padding:'8px 0',opacity:state==='next'?.45:1}},
+      h('div',{style:{...row,justifyContent:'space-between'}},
+        h('span',{style:{fontWeight:state==='now'?600:400}},(state==='done'?'✓  ':state==='now'?'●  ':'○  ')+s.label),
+        state==='now'&&progress&&progress.total?h('span',{style:muted},`${num(progress.done)} of ${num(progress.total)}`):
+        state==='now'&&progress&&progress.done?h('span',{style:muted},num(progress.done)):null),
+      state==='now'&&h(Bar,{value:p}))
+  }))
+}
+function Details({summary,children}){
+  return h('details',{style:{borderTop:border,padding:'12px 0'}},h('summary',{style:{cursor:'pointer',fontWeight:550}},summary),h('div',{style:{paddingTop:8}},children))
+}
+
 function App({ctx}){
-  const [files,setFiles]=useState(false)
-  const [file,setFile]=useState(null), [job,setJob]=useState(null)
-  const [busy,setBusy]=useState(''), [error,setError]=useState(''), [page,setPage]=useState(0)
-  const [confirm,setConfirm]=useState(''), [memory,setMemory]=useState(false), [send,setSend]=useState('')
-  const key=useRef(''), alive=useRef(true), locked=useRef(false)
+  const [file,setFile]=useState(null), [job,setJob]=useState(null), [view,setView]=useState('pick')
+  const [sent,setSent]=useState(0), [error,setError]=useState('')
+  const [files,setFiles]=useState(false), [memory,setMemory]=useState(false), [update,setUpdate]=useState(false)
+  const [list,setList]=useState(null), [page,setPage]=useState(0)
+  const key=useRef(''), alive=useRef(true), locked=useRef(false), picker=useRef(null)
   useEffect(()=>{alive.current=true;return ()=>{alive.current=false}},[])
   const post=(action,body={})=>{
     if(!alive.current)throw Error()
@@ -22,19 +54,22 @@ function App({ctx}){
   }
   async function task(fn){
     if(locked.current)return
-    locked.current=true;setBusy('Contacting Hermes…');setError('')
-    try{await fn()}catch{setError('Request interrupted or rejected. Check status before retrying. Staged files expire after an hour of inactivity.')}
-    finally{locked.current=false;setBusy('')}
+    locked.current=true;setError('')
+    try{await fn()}catch{if(alive.current)setError('Lost contact with Hermes. Nothing is lost: check again in a moment.')}
+    finally{locked.current=false}
   }
-  async function read(p=0){
+  async function watch(){
     while(alive.current){
-      const r=await post('status',{page:p})
-      if(!['scanning','writing'].includes(r.state)){setJob(r);setPage(p);return}
-      setBusy(r.state==='writing'?'Backing up, importing and verifying…':'Checking conversations and branches…')
-      await new Promise(resolve=>setTimeout(resolve,1200))
+      const r=await post('status',{page:0})
+      setJob(r)
+      if(r.state==='scanning'||r.state==='writing'){await new Promise(resolve=>setTimeout(resolve,700));continue}
+      setList(r.rows?{rows:r.rows,more:r.more}:null);setPage(0)
+      setView(r.state==='ready'?'review':r.state==='done'?'done':'failed')
+      return
     }
   }
-  async function preview(){
+  async function upload(){
+    setView('upload');setSent(0)
     key.current=(await post('start',{size:file.size})).key
     let offset=0
     while(offset<file.size){
@@ -43,64 +78,122 @@ function App({ctx}){
       for(let i=0;i<bytes.length;i+=8192)raw+=String.fromCharCode(...bytes.subarray(i,i+8192))
       const r=await post('chunk',{offset,data:btoa(raw)})
       if(r.offset!==offset+bytes.length)throw Error()
-      offset=r.offset;setBusy(`Transferring to your Hermes server · ${Math.round(100*offset/file.size)}%`)
+      offset=r.offset;setSent(offset/file.size)
     }
-    await post('preview');await read()
+    await post('preview');setJob({state:'scanning'});setView('scan');await watch()
   }
   async function commit(){
-    await post('commit',{approval:job.approval,confirm,memory,retain:send,files});setConfirm('');await read()
+    // confirm and retain keep this page working against a 0.2 server half.
+    await post('commit',{approval:job.approval,confirm:'IMPORT',memory,retain:memory?'SEND':'',files:files&&canFiles,update:update&&changed>0})
+    setJob({...job,state:'writing',progress:{step:'backup'}});setView('write');await watch()
   }
+  async function browse(p){const r=await post('status',{page:p});setList({rows:r.rows||[],more:r.more});setPage(p)}
   async function reset(){
-    await post('discard');key.current='';setJob(null);setPage(0);setFile(null);setFiles(false);setMemory(false);setSend('');setConfirm('')
+    if(key.current)try{await post('discard')}catch{}
+    key.current='';setJob(null);setFile(null);setList(null);setPage(0);setMemory(false);setFiles(false);setUpdate(false);setError('');setView('pick')
   }
-  const c=job?.counts||{}, ready=job?.state==='ready', done=job?.state==='done', r=job?.result||{}
-  const size=n=>n>=1048576?`${Math.round(n/1048576)} MB`:`${Math.ceil((n||0)/1024)} KB`
-  const pending=(c.new||0)+(c.unrecorded||0), canFiles=!!c.files_present, go=pending>0||(files&&canFiles)
+
+  const c=job?.counts||{}, r=job?.result||{}, progress=job?.progress
+  const canFiles=!!c.files_present, fresh=c.new||0, here=(c.existing||0)+(c.unrecorded||0)+(c.legacy||0)
+  const changed=c.changed||0, renew=update&&changed>0
+  const withFiles=files&&canFiles, go=fresh>0||(c.unrecorded||0)>0||withFiles||renew
+  const sources=['chatgpt','claude','codex-cloud'].filter(k=>c['new_'+k]).map(k=>`${num(c['new_'+k])} from ${NAMES[k]}`)
   const left=[
-    c.group_chats&&`${c.group_chats} group chats (not supported)`,
-    c.duplicate&&`${c.duplicate} copies with no additional visible messages or files`,
-    c.oversized&&`${c.oversized} conversations above Hermes's size limit for one session`,
-    c.changed&&`${c.changed} conversations that changed since they were imported`,
-    c.legacy&&`${c.legacy} conversations from an earlier import, left as they are`,
-    c.files_missing&&`${c.files_missing} referenced files that are not in this ZIP`,
-    c.files_unreferenced&&`${c.files_unreferenced} files in the ZIP that no imported conversation refers to`,
-    !files&&c.files_present&&`${c.files_present} attachment files (${size(c.files_bytes)}), unless you tick the box below`,
+    c.duplicate&&`${plural(c.duplicate,'copy','copies')} of a conversation that add nothing new`,
+    c.group_chats&&`${plural(c.group_chats,'group chat','group chats')}: not supported yet`,
+    c.oversized&&`${plural(c.oversized,'conversation','conversations')} too large for one Hermes session`,
+    !renew&&changed&&`${plural(changed,'conversation','conversations')} with a newer version in this export: your Hermes copy is kept unless you choose to update`,
+    c.files_missing&&`${plural(c.files_missing,'attachment','attachments')} that the export refers to but does not contain`,
+    c.files_unreferenced&&`${plural(c.files_unreferenced,'file','files')} in the ZIP that no conversation uses, such as your ChatGPT library`,
+    !withFiles&&canFiles&&`${plural(c.files_present,'attachment file','attachment files')}, because you chose not to include them`,
   ].filter(Boolean)
-  const field=(title,value,change)=>h('input',{style:control,placeholder:title,'aria-label':title,value,onChange:e=>change(e.target.value),disabled:!!busy})
-  return h('main',{style:{height:'100%',overflowY:'auto'}},h('div',{style:{maxWidth:780,margin:'0 auto',padding:'32px 5%',lineHeight:1.6}},
-    h('div',{style:{...muted,letterSpacing:2}},'HISTORY  /  '+(done?'RECEIPT':ready?'REVIEW':'SOURCE')),
-    h('h1',{style:{fontSize:27,fontWeight:600}},'Conversation Importer'),
-    !key.current&&!busy&&h('section',{},
-      h('p',{},'Choose a ChatGPT or Claude export ZIP. Preview sends the entire archive to the connected Hermes profile, not to a model. Use a trusted, encrypted connection.'),
-      h('div',{style:line},h('input',{type:'file',accept:'.zip','aria-label':'Export ZIP',onChange:e=>setFile(e.target.files[0])})),
-      h('div',{style:line},button('Preview archive',()=>task(preview),!file,true)),
-      h('p',{style:muted},'Conversations, alternate branches and Codex Cloud tasks go into the current profile, labelled with their platform. Attachment files are optional. Local CLI logs and group chats are not imported.')),
-    busy&&h('p',{role:'status',style:line},busy+' Keep this page open.'),
-    error&&h('p',{role:'alert'},error),
-    ready&&!busy&&h('section',{},
-      h('div',{style:line},`ChatGPT ${c.chatgpt||0}  ·  Claude ${c.claude||0}  ·  Codex Cloud ${c['codex-cloud']||0} (${c.undated||0} undated)  ·  Alternate branches ${c.branches||0}`),
-      h('div',{style:line},...['new','existing','unrecorded','legacy','changed','duplicate','oversized','empty'].map(k=>h('span',{key:k,style:control},`${c[k]||0} ${k}`))),
-      !!c['codex-cloud']&&h('p',{style:muted},'Codex Cloud tasks can contain source code and diffs. Tasks without a date are titled [Undated] and sorted by import time.'),
-      h('p',{},left.length?'Not transferred from this ZIP:':'Everything this plugin reads from the ZIP will be in Hermes after the import.'),
-      !!left.length&&h('ul',{},left.map((text,i)=>h('li',{key:i},text))),
-      h('p',{style:muted},'Only new sessions are written. Nothing already in Hermes is changed. A chat you deleted in Hermes stays deleted: Hermes refuses to import it again. Keep the ZIP if you need anything listed above.'),
-      h('div',{style:line},button('Previous',()=>task(()=>read(page-1)),!page),`Page ${page+1}`,button('Next',()=>task(()=>read(page+1)),!job.more)),
-      job.rows.map(([status,title,source,t],i)=>h('div',{key:i,style:{borderTop:border,padding:'8px 0',overflowWrap:'anywhere'}},h('span',{style:muted},`${status} · ${source} · ${new Date(1000*t).toLocaleDateString()}`),h('div',{},title))),
-      (pending>0||canFiles)&&h('div',{style:{borderTop:border,paddingTop:16}},
-        h('p',{},'The session database is backed up before new sessions are written. Imported messages become searchable and may be sent to a model if you resume a chat.'),
-        canFiles&&h('label',{style:line},h('input',{type:'checkbox',checked:files,onChange:e=>setFiles(e.target.checked)}),`Also copy ${c.files_present} attachment files (${size(c.files_bytes)}) into this profile's images and attachments folders`),
-        files&&h('p',{style:muted},'Files are copied, never opened or run. In new sessions they are shown with the message they came with. Sessions already in Hermes are not edited; their files are copied and listed in the import manifest.'),
-        h('label',{style:line},h('input',{type:'checkbox',checked:memory,onChange:e=>{setMemory(e.target.checked);setSend('')}}),'Also submit new ChatGPT and Claude text to local Hindsight'),
-        memory&&h('div',{},h('p',{},'Shares dated conversation text with the local hermes bank. Excludes Codex Cloud, tool records and attachments. Its configured providers may process it externally. This cannot be undone by restoring the session backup.'),field('Type SEND',send,setSend)),
-        h('div',{style:line},field('Type IMPORT',confirm,setConfirm),button(c.new?`Import ${c.new} sessions`:files?'Copy files':'Record provenance',()=>task(commit),!!error||!go||confirm!=='IMPORT'||(memory&&send!=='SEND'),true)))) ,
-    done&&h('section',{},h('h2',{},`Verified ${r.added} imported sessions`),
-      !!r.refused&&h('p',{role:'alert'},`${r.refused} sessions were refused by Hermes and not imported. Chats deleted in Hermes cannot be imported again.`),
-      !!r.recorded&&h('p',{},`Recorded provenance for ${r.recorded} sessions that were already here.`),
-      !!r.files&&h('p',{},`Stored ${r.files} file references in the images and attachments folders.`+(r.files_missing?` ${r.files_missing} were not in the ZIP.`:'')),
-      r.backup&&h('p',{},'Backup: '+r.backup),job.result.memory_error&&h('p',{role:'alert'},'Memory submission incomplete. Check local receipts before retrying.'),job.result.submitted&&h('p',{},`${job.result.submitted} memory submissions accepted, processing not verified.`)),
-    job?.state==='invalid'&&h('p',{role:'alert'},'Could not prepare this archive. Check the ZIP format and size. No sessions were written.'),
-    job?.state==='check'&&h('p',{role:'alert'},'Import not confirmed. Some sessions may have been written. Preview the ZIP again to see what is already in Hermes before retrying.'),
-    key.current&&!busy&&h('div',{style:line},error&&button('Check status',()=>task(()=>read())),button(done?'Clear staging':'Discard staging',()=>task(reset)))
+  const steps=[{id:'backup',label:'Backing up your Hermes history'},
+    withFiles&&{id:'files',label:'Copying pictures and files'},
+    {id:'sessions',label:fresh&&renew?'Adding and updating conversations':fresh?'Adding conversations':'Updating conversations'},
+    memory&&{id:'memory',label:'Sending to Hindsight'}].filter(Boolean)
+  const added=r.added||0
+  const check=(checked,change,title,note)=>h('label',{style:{display:'flex',gap:12,padding:'10px 0',cursor:'pointer',alignItems:'flex-start'}},
+    h('input',{type:'checkbox',checked,onChange:e=>change(e.target.checked),style:{marginTop:5}}),
+    h('span',{},h('span',{style:{fontWeight:550}},title),h('span',{style:{...muted,display:'block'}},note)))
+
+  return h('main',{style:{height:'100%',overflowY:'auto'}},h('div',{style:{maxWidth:680,margin:'0 auto',padding:'40px 5% 64px',lineHeight:1.6}},
+    h('div',{style:{...muted,marginBottom:22}},'Conversation Importer'),
+
+    view==='pick'&&h('section',{},
+      h('h1',{style:big},'Bring your ChatGPT and Claude history into Hermes'),
+      h('p',{style:muted},'Your conversations arrive with their original dates, searchable alongside everything else.'),
+      h('div',{style:{...card,borderStyle:'dashed',textAlign:'center',padding:'32px 20px'},
+        onDragOver:e=>e.preventDefault(),onDrop:e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f&&/\.zip$/i.test(f.name))setFile(f)}},
+        h('input',{ref:picker,type:'file',accept:'.zip',style:{display:'none'},'aria-label':'Export ZIP',onChange:e=>setFile(e.target.files[0]||null)}),
+        file?h('div',{},h('div',{style:{fontWeight:600,overflowWrap:'anywhere'}},file.name),h('div',{style:{...muted,marginBottom:14}},size(file.size)),
+            h('div',{style:{...row,justifyContent:'center'}},h(Button,{label:'Continue',primary:true,onClick:()=>task(upload)}),h(Button,{label:'Choose another',onClick:()=>picker.current.click()}))):
+          h('div',{},h('div',{style:{marginBottom:14}},'Drop your export ZIP here'),h(Button,{label:'Choose export ZIP',primary:true,onClick:()=>picker.current.click()}))),
+      h('p',{style:muted},'Export from ChatGPT (Settings, Data controls, Export) or Claude (Settings, Privacy, Export data), then use the ZIP they email you. It is sent to your own Hermes server, not to a model. Nothing is imported until you confirm on the next screen.')),
+
+    view==='upload'&&h('section',{role:'status'},h('h1',{style:big},'Sending your export to Hermes'),
+      h('p',{style:muted},`${size(sent*(file?.size||0))} of ${size(file?.size)} · keep this page open`),h(Bar,{value:sent})),
+
+    view==='scan'&&h('section',{role:'status'},h('h1',{style:big},'Reading your conversations'),
+      h('p',{style:muted},progress?.step==='compare'?'Checking which ones are already in Hermes':progress?.done?`${num(progress.done)} found so far`:'Opening the export'),
+      h(Bar,{value:progress?.step==='compare'&&progress.total?progress.done/progress.total:null})),
+
+    view==='review'&&h('section',{},
+      h('h1',{style:big},fresh?`${plural(fresh,'conversation','conversations')} ready to import`:changed?`${plural(changed,'conversation has','conversations have')} a newer version`:withFiles?'These conversations are already in Hermes':'Everything here is already in Hermes'),
+      h('p',{style:muted},[
+        fresh&&sources.join(' · '),
+        fresh&&c.first&&(month(c.first)===month(c.last)?month(c.first):`${month(c.first)} to ${month(c.last)}`),
+        c.new_branches&&`includes ${plural(c.new_branches,'alternate version','alternate versions')} from edited or regenerated chats`,
+        here&&`${num(here)} already in Hermes${fresh?' will be skipped':''}`,
+      ].filter(Boolean).join(' · ')),
+      (go||canFiles||changed>0)&&h('div',{style:card},
+        changed>0&&check(update,setUpdate,`Update ${plural(changed,'conversation','conversations')} already in Hermes`,
+          'Replaces your Hermes copy with the version in this export. Any chat you have continued in Hermes is left as it is.'),
+        canFiles&&check(files,setFiles,`Include ${plural(c.files_present,'picture and file','pictures and files')} (${size(c.files_bytes)})`,
+          fresh?'They appear in the chats they were sent in.':'They will be added to the chats they were sent in.'),
+        fresh>0&&check(memory,setMemory,'Add to Hindsight memory','Sends the text of new ChatGPT and Claude chats to your local Hindsight, which may use its own model providers. This cannot be undone from here.'),
+        h('div',{style:{...row,paddingTop:10}},
+          h(Button,{label:fresh?`Import ${plural(fresh,'conversation','conversations')}`:renew?`Update ${plural(changed,'conversation','conversations')}`:withFiles?'Add pictures and files':'Finish',primary:true,disabled:!go,onClick:()=>task(commit)}),
+          h(Button,{label:'Cancel',onClick:()=>task(reset)})),
+        h('p',{style:{...muted,margin:'12px 0 0'}},'Your Hermes history is backed up first. Nothing already in Hermes is removed.')),
+      !go&&!canFiles&&!changed&&h('div',{style:row},h(Button,{label:'Done',primary:true,onClick:()=>task(reset)})),
+      !!left.length&&h(Details,{summary:`What will not come across (${left.length})`},
+        h('ul',{style:{margin:0,paddingLeft:20}},left.map((text,i)=>h('li',{key:i},text))),
+        h('p',{style:muted},'Keep the ZIP if you need any of these.')),
+      !!c['new_codex-cloud']&&h(Details,{summary:'About Codex Cloud tasks'},h('p',{style:{...muted,margin:0}},'Tasks can contain source code and diffs. The export gives them no date, so they are titled [Undated] and sorted by import time.')),
+      list&&h(Details,{summary:'Browse the conversations in this export'},
+        h('div',{style:{maxHeight:320,overflowY:'auto'}},list.rows.map(([status,title,source,t],i)=>h('div',{key:i,style:{padding:'6px 0',overflowWrap:'anywhere'}},
+          h('div',{},title),h('div',{style:muted},`${STATUS[status]||status} · ${NAMES[source]||source} · ${new Date(1000*t).toLocaleDateString()}`)))),
+        h('div',{style:{...row,paddingTop:10}},h(Button,{label:'Newer',disabled:!page,onClick:()=>task(()=>browse(page-1))}),h(Button,{label:'Older',disabled:!list.more,onClick:()=>task(()=>browse(page+1))})))),
+
+    view==='write'&&h('section',{},h('h1',{style:big},fresh?`Importing ${plural(fresh,'conversation','conversations')}`:renew?`Updating ${plural(changed,'conversation','conversations')}`:'Adding pictures and files'),
+      h('p',{style:muted},'This usually takes a minute or two. Keep this page open.'),
+      h(Steps,{steps,current:progress?.step||'backup',progress})),
+
+    view==='done'&&h('section',{},
+      h('div',{style:{fontSize:34,lineHeight:1,color:'var(--ui-accent)',marginBottom:10}},'✓'),
+      h('h1',{style:big},added?`${plural(added,'conversation','conversations')} imported`:r.updated?`${plural(r.updated,'conversation','conversations')} updated`:r.attached?'Pictures and files added':'All up to date'),
+      h('p',{},added?(c.first?`Your history from ${month(c.first)} to ${month(c.last)} is now in Hermes. `:'')+'Search finds it, and each chat sits under its original date.':'Your imported chats are unchanged apart from what is listed below.'),
+      h('div',{style:card},[
+        added&&'✓  '+`${plural(added,'conversation','conversations')} added and checked against the export`,
+        added&&r.updated&&'✓  '+`${plural(r.updated,'conversation','conversations')} updated to the version in this export`,
+        r.files&&'✓  '+`${plural(r.files,'picture and file','pictures and files')} attached to their messages`,
+        r.kept&&'–  '+`${plural(r.kept,'conversation','conversations')} left as ${r.kept===1?'it is':'they are'} because you continued ${r.kept===1?'it':'them'} in Hermes`,
+        r.submitted&&'✓  '+`${plural(r.submitted,'document','documents')} sent to Hindsight, which processes them in the background`,
+        r.files_missing&&'–  '+`${plural(r.files_missing,'attachment was','attachments were')} not in the export, so could not be added`,
+        r.unattached&&'–  '+`${plural(r.unattached,'file','files')} left out because the chat has changed since it was imported`,
+      ].filter(Boolean).map((text,i)=>h('div',{key:i,style:{padding:'3px 0'}},text)),
+        !!r.refused&&h('div',{role:'alert',style:{padding:'3px 0'}},`${plural(r.refused,'conversation was','conversations were')} skipped because you deleted ${r.refused===1?'it':'them'} in Hermes before.`),
+        r.memory_error&&h('div',{role:'alert',style:{padding:'3px 0'}},'Hindsight did not accept everything. Your conversations are imported; memory can be retried later.')),
+      h('div',{style:row},h(Button,{label:'Import another export',primary:true,onClick:()=>task(reset)})),
+      r.backup&&h('p',{style:{...muted,marginTop:18}},`The upload has been cleared from the server. A backup of your history from before this import is kept in conversation-importer/backups (${r.backup}).`)),
+
+    view==='failed'&&h('section',{role:'alert'},
+      h('h1',{style:big},job?.state==='invalid'?'This file could not be read':'The import did not finish'),
+      h('p',{},job?.state==='invalid'?'It does not look like a ChatGPT or Claude export ZIP. Nothing was imported.':'Some conversations may already be in Hermes. Start again with the same ZIP: anything already imported is skipped.'),
+      h('div',{style:row},h(Button,{label:'Start again',primary:true,onClick:()=>task(reset)}))),
+
+    error&&h('div',{role:'alert',style:{...card,borderColor:'var(--ui-accent)'}},h('p',{style:{marginTop:0}},error),
+      h('div',{style:row},key.current&&h(Button,{label:'Check again',onClick:()=>task(watch)}),h(Button,{label:'Start again',onClick:()=>task(reset)})))
   ))
 }
 function Page({ctx}){

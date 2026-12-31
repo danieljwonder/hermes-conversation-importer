@@ -107,30 +107,133 @@ def records(path):
             del obj, rows
 
 
+MARK = re.compile('\ue200(\\w+)\ue202(.*?)\ue201', re.S)
+PRIVATE = re.compile('[\ue000-\uf8ff]')
+TRACKING = re.compile(r'[?&]utm_source=chatgpt\.com')
+FOOTNOTE = re.compile(r'\u3010\d+[\u2020:][^\u3011\n]{0,80}\u3011')
+LABELS = {'image_asset_pointer':'[Image]', 'audio_asset_pointer':'[Audio]', 'real_time_user_audio_video_asset_pointer':'[Audio]'}
+
+
+def fenced(text, language=''):
+    fence = '````' if '```' in text else '```'
+    return fence+language+'\n'+text.strip('\n')+'\n'+fence
+
+
+def tidy(text, meta):
+    """Turn ChatGPT's inline citation and widget markers into ordinary Markdown links or plain names."""
+    text = FOOTNOTE.sub('', text)
+    if not PRIVATE.search(text):
+        return text
+    alts = {}
+    for ref in meta.get('content_references') or []:
+        if not isinstance(ref, dict):
+            continue
+        for item in ref.get('items') or []:
+            if not isinstance(item, dict):
+                continue
+            link = ref.get('alt') or (f"([{item.get('attribution') or item.get('title') or 'source'}]({item['url']}))" if item.get('url') else '')
+            for r in item.get('refs') or []:
+                if isinstance(r, dict):
+                    alts.setdefault(f"turn{r.get('turn_index')}{r.get('ref_type')}{r.get('ref_index')}", link)
+    def swap(found):
+        kind, payload = found.group(1), found.group(2)
+        ids = []
+        if kind=='entity':
+            try:
+                return str(json.loads(payload)[1])
+            except (ValueError, IndexError, TypeError):
+                return ''
+        if kind=='cite':
+            ids = payload.split('\ue202')
+        elif kind=='genui':
+            try:
+                cited = json.loads(payload).get('citation') or {}
+                ids = cited.get('refs') or [cited.get('ref')]
+            except (ValueError, AttributeError):
+                pass
+        return ' '.join(dict.fromkeys(alts[i] for i in ids if alts.get(i)))
+    return TRACKING.sub('', PRIVATE.sub('', MARK.sub(swap, text)))
+
+
+def thinking(blocks):
+    lines = []
+    for block in blocks or []:
+        if isinstance(block, dict):
+            lines.extend(str(block[k]).strip() for k in ('summary','content','thinking') if isinstance(block.get(k), str) and block[k].strip())
+    return '\n\n'.join(lines)
+
+
+def hidden(m):
+    role = m['author']['role']
+    return role not in ('user','assistant') or (m.get('metadata') or {}).get('is_visually_hidden_from_conversation') or m.get('recipient') not in (None,'all')
+
+
+def context(m):
+    """Plain text of a hidden message, for the import manifest."""
+    value = m.get('content') or {}
+    parts = [p for p in value.get('parts') or [] if isinstance(p, str)]
+    parts += [value[k] for k in ('text','user_profile','user_instructions') if isinstance(value.get(k), str)]
+    return '\n'.join(parts)
+
+
 def render(m, source):
+    """One export message as (role, readable text, reasoning). Empty text means nothing to show.
+
+    The transcript holds what the person saw: prose, links, code that was run and its output.
+    Internal records (search calls, page dumps, memory writes, raw metadata) are left out.
+    """
     if source == 'claude':
         role = 'user' if m['sender']=='human' else 'assistant'
-        parts = m.get('content') or []
-        chunks = [v['text'] if v.get('type')=='text' else '[Historical block] '+dump(v) for v in parts]
+        parts = [v for v in m.get('content') or [] if isinstance(v, dict)]
+        chunks = [v['text'] for v in parts if v.get('type')=='text' and isinstance(v.get('text'), str) and v['text'].strip()]
         if m.get('text') and m['text'] not in '\n'.join(chunks):
             chunks.insert(0, m['text'])
         for k in ('attachments','files','files_v2'):
-            if m.get(k):
-                chunks.append('[Historical '+k+'] '+dump(m[k]))
-    else:
-        role = m['author']['role']
-        value = m.get('content') or {}
-        parts = value.get('parts') if isinstance(value,dict) else None
-        chunks = [x if isinstance(x,str) else dump(x) for x in parts] if parts else [dump(value)]
-        meta = m.get('metadata') or {}
-        for k in ('attachments','citations','content_references'):
-            if meta.get(k):
-                chunks.append('[Historical '+k+'] '+dump(meta[k]))
-        if role not in ('user','assistant') or meta.get('is_visually_hidden_from_conversation') or m.get('recipient') not in (None,'all'):
-            # Keep this text inert: no system role, tool call or tool result objects.
-            chunks.insert(0,'[Historical context: '+role+']')
-            role = 'assistant'
-    return role, ('\n'.join(chunks) or '[Empty message]').encode("utf8", "backslashreplace").decode()
+            for item in m.get(k) or []:
+                name = isinstance(item, dict) and (item.get('file_name') or item.get('name'))
+                if name:
+                    chunks.append(f'[Attachment: {name}]')
+        return role, '\n\n'.join(chunks), thinking(v for v in parts if v.get('type')=='thinking')
+    role = m['author']['role']
+    value = m.get('content') if isinstance(m.get('content'), dict) else {}
+    kind = value.get('content_type')
+    meta = m.get('metadata') or {}
+    target = m.get('recipient')
+    text = value.get('text') if isinstance(value.get('text'), str) else ''
+    if kind=='thoughts':
+        return 'assistant', '', thinking(value.get('thoughts'))
+    if role=='assistant' and target=='python' and text.strip():
+        return 'assistant', fenced(text, 'python'), ''
+    if role=='assistant' and target=='canmore.create_textdoc':
+        try:
+            doc = json.loads(''.join(p for p in value.get('parts') or [] if isinstance(p, str)) or text)
+            body = str(doc['content'])
+            form = str(doc.get('type') or '')
+            return 'assistant', f"**{doc.get('name') or 'Document'}**\n\n"+(fenced(body, form.split('/',1)[1]) if form.startswith('code/') else body), ''
+        except (ValueError, KeyError, TypeError):
+            return 'assistant', '', ''
+    if role=='tool' and kind=='execution_output' and text.strip():
+        return 'assistant', fenced(text if len(text)<=20000 else text[:20000]+'\n… (output shortened)'), ''
+    chunks = []
+    if role=='tool' and kind=='multimodal_text':
+        # Generated pictures arrive as tool messages. Keep the picture, not the tool's notes.
+        chunks = [LABELS[p['content_type']] for p in value.get('parts') or [] if isinstance(p, dict) and p.get('content_type') in LABELS][:1]
+        return 'assistant', '\n\n'.join(chunks), ''
+    if hidden(m) or kind not in (None,'text','multimodal_text'):
+        return ('assistant' if role!='user' else 'user'), '', ''
+    label = ''
+    for part in value.get('parts') or []:
+        if isinstance(part, str):
+            if part.strip():
+                chunks.append(tidy(part, meta))
+        elif isinstance(part, dict):
+            if part.get('content_type')=='audio_transcription' and isinstance(part.get('text'), str) and part['text'].strip():
+                chunks.append(part['text'])
+            else:
+                label = label or LABELS.get(part.get('content_type'), '')
+    if not chunks and (label or meta.get('attachments')):
+        chunks.append(label or '[File]')
+    return role, '\n\n'.join(chunks).encode("utf8", "backslashreplace").decode(), ''
 
 
 def assets(m):
@@ -243,17 +346,21 @@ def branches(source, cid, c):
         if not chain:
             continue
         messages, stamps, lineage, preamble, files = [], [], [], [], []
+        thought = ''
         stamp = base
         for mid,m in reversed(chain):
             stamp = epoch(m.get('create_time') or m.get('created_at')) or stamp
             if stamp is None:
                 raise ValueError('undated thread')
-            role,text = render(m,source)
+            role,text,reason = render(m,source)
             stamps.append([mid,stamp])
             if source=="chatgpt" and m["author"]["role"] in ("user","assistant") and not (m.get("metadata") or {}).get("is_visually_hidden_from_conversation"):
                 lineage.append(digest([m.get("id") or mid, role, m.get("content")]))
             if not messages and source=='chatgpt' and (m['author']['role']=='system' or (m.get('metadata') or {}).get('is_visually_hidden_from_conversation')):
-                preamble.append([mid,stamp,text])
+                preamble.append([mid,stamp,context(m)])
+                continue
+            thought = '\n\n'.join(x for x in (thought, reason) if x) if role=='assistant' else ''
+            if not text:
                 continue
             if not messages and role=='assistant':
                 messages.append(dict(role='user',content='[Imported conversation begins with context]',timestamp=stamp))
@@ -261,6 +368,9 @@ def branches(source, cid, c):
                 messages[-1]['content'] += '\n\n'+text
             else:
                 messages.append(dict(role=role,content=text,timestamp=stamp))
+            if thought and role=='assistant':
+                messages[-1]['reasoning'] = '\n\n'.join(x for x in (messages[-1].get('reasoning'), thought) if x)
+                thought = ''
             if source=='chatgpt':
                 files.extend([len(messages)-1, k, name] for k, name in assets(m))
         if not messages:
@@ -322,14 +432,15 @@ def known(home):
     """What this profile already holds, read through the storage interface.
 
     Returns (table, own): table maps (platform, foreign id) to the recorded fingerprint and
-    session, from Hermes's own origin field or from the manifest; own maps (platform, id suffix)
+    session, from Hermes's own origin field or from the manifest; own maps an id suffix
     to every session carrying one of this plugin's ids, which still identifies an import when
     the manifest is missing.
     """
-    table, own = {}, {}
+    table, own, present = {}, {}, set()
     if not (home/'state.db').is_file():
         return table, own
-    query = SessionQuery(sources=SOURCES, include_archived=True, include_hidden=True, min_message_count=0)
+    # Every source is listed: Hermes relabels an imported chat with the app it was opened in.
+    query = SessionQuery(include_archived=True, include_hidden=True, min_message_count=0)
     with open_persistence_reader(home) as store:
         offset = 0
         while True:
@@ -339,14 +450,16 @@ def known(home):
             offset += len(page)
             for entry in page:
                 row = entry.session
+                present.add(row.session_id)
                 item = (row.origin or {}).get('imported_from') or {}
-                if item.get('foreign_session_id'):
-                    table[row.source, item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=row.session_id)
+                tool = item.get('tool') if item.get('tool') in SOURCES else row.source
+                if item.get('foreign_session_id') and tool in SOURCES:
+                    table[tool, item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=row.session_id)
                 match = OWN_ID.fullmatch(row.session_id)
                 if match:
-                    own[row.source, match[1]] = row.session_id
+                    own[match[1]] = row.session_id
     for item in manifest(home):
-        if item.get('kind')=='session' and own.get((item.get('tool'), str(item.get('session'))[-24:]))==item.get('session'):
+        if item.get('kind')=='session' and item.get('session') in present:
             table[item['tool'], item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=item['session'], recorded=True)
     return table, own
 
@@ -356,7 +469,7 @@ def state(found, o):
     hit = table.get((o['tool'], o['foreign_session_id']))
     if hit:
         return 'existing' if hit['fingerprint']==o['fingerprint'] else 'changed'
-    if (o['tool'], suffix(o)) in own:
+    if suffix(o) in own:
         return 'unrecorded'
     if (o['tool'], o['original_id']) in table:
         return 'legacy'
@@ -365,7 +478,7 @@ def state(found, o):
 
 def located(found, o):
     table, own = found
-    return (table.get((o['tool'], o['foreign_session_id'])) or {}).get('session') or own.get((o['tool'], suffix(o)))
+    return (table.get((o['tool'], o['foreign_session_id'])) or {}).get('session') or own.get(suffix(o))
 
 
 def family(source, cid, c):
@@ -446,13 +559,16 @@ def archive_files(z):
     return index
 
 
-def plan(path, stage, found):
+def plan(path, stage, found, report=None):
+    report = report or (lambda *a: None)
     counts = Counter()
+    span = []
     stage.executescript('create table raw(source,cid,score,body,family,primary key(source,cid)); create index families on raw(source,family); create table batch(status,title,body)')
     for source,cid,c in records(path):
         if not cid or len(cid)>200 or ':branch:' in cid:
             raise ValueError('missing or invalid id')
         counts['records']+=1
+        report('read', counts['records'], None)
         score = len(c.get('mapping') or c.get('chat_messages') or c.get('turns') or [])
         stage.execute('insert into raw values(?,?,?,?,?) on conflict(source,cid) do update set score=excluded.score,body=excluded.body,family=excluded.family where excluded.score>=raw.score',(source,cid,score,dump(c),family(source,cid,c)))
     with zipfile.ZipFile(path) as z:
@@ -466,7 +582,9 @@ def plan(path, stage, found):
     size = 0
     wanted = set()
     counts['unique_ids']=stage.execute('select count(*) from raw').fetchone()[0]
-    for source,group in stage.execute('select distinct source,family from raw order by source,family'):
+    groups = stage.execute('select distinct source,family from raw order by source,family').fetchall()
+    for number,(source,group) in enumerate(groups):
+        report('compare', number, len(groups))
         counts[source]+=1
         n = 0
         for row in candidates(stage,source,group,counts):
@@ -481,10 +599,15 @@ def plan(path, stage, found):
                 raise ValueError('expanded history exceeds limit')
             stage.execute('insert into batch values(?,?,?)',(status,row['title'],data))
             counts[status]+=1
+            if status=='new':
+                counts['new_'+source] += 1
+                counts['new_branches'] += int(':branch:' in row['origin']['original_id'])
+                if not row['origin'].get('undated'):
+                    span.append(row['started_at'])
             if status not in ('duplicate','oversized'):
                 n+=1
                 counts['messages']+=len(row['messages'])
-                if status in ('new','unrecorded','existing'):
+                if status in ('new','unrecorded','existing','changed'):
                     wanted.update(k for _,k,_ in row['files'])
         counts['empty']+=int(n==0)
         counts['branches']+=max(n-1,0)
@@ -493,6 +616,8 @@ def plan(path, stage, found):
     counts.update(files=len(wanted), files_present=len(present), files_missing=len(wanted-present),
                   files_bytes=sum(available[k].file_size for k in present),
                   files_unreferenced=len({m.filename for m in available.values()}-{available[k].filename for k in present}))
+    if span:
+        counts.update(first=min(span), last=max(span))
     stage.commit()
     return dict(counts)
 
@@ -547,7 +672,7 @@ def reference(entry, role):
     return 'MEDIA:'+entry['path']
 
 
-def copy_files(home, archive, names):
+def copy_files(home, archive, names, report=None):
     """Copy referenced attachment files out of the export into the profile's media folders.
 
     Pictures go under ``images/`` and everything else under ``attachments/``, the folders Hermes
@@ -564,7 +689,9 @@ def copy_files(home, archive, names):
     copied = {}
     with zipfile.ZipFile(archive) as z:
         available = archive_files(z)
-        for key in sorted(names):
+        for number, key in enumerate(sorted(names)):
+            if report:
+                report('files', number, len(names))
             member = available.get(key)
             if not member or member.flag_bits & 1 or member.file_size>1024*MiB:
                 continue
@@ -628,7 +755,7 @@ def attach(store, sid, planned, files, counts):
     replies = [index for index in wanted if stored[index].role!='user']
     untouched = len(stored)==len(planned) and all(ours(row, index) and not row.tool_calls for index, row in enumerate(stored))
     if replies and untouched:
-        store.messages.replace_transcript(sid, [NewMessage(role=row.role, content=text(index), timestamp=row.timestamp)
+        store.messages.replace_transcript(sid, [NewMessage(role=row.role, content=text(index), timestamp=row.timestamp, reasoning=row.reasoning)
                                                 for index, row in enumerate(stored)], ReplaceMode.PRESERVE_EXISTING_ARCHIVE)
         done = set(wanted)
     else:
@@ -639,6 +766,29 @@ def attach(store, sid, planned, files, counts):
         raise ValueError('attachment verification failed')
     counts['attached'] += sum(len(wanted[index]) for index in done)
     counts['unattached'] += sum(len(lines) for index, lines in wanted.items() if index not in done)
+
+
+def refresh(store, sid, row, files, counts):
+    """Replace a session imported earlier with the version in this export.
+
+    Only when the Hermes copy is still exactly an import: never reopened, no tool activity and
+    no message later than the import's end. A chat continued in Hermes is kept as it is.
+    """
+    saved = store.sessions.get(sid)
+    stored = list(store.messages.read_transcript(sid))
+    if (saved is None or saved.end_reason!='imported' or not stored or not fits(row)
+            or any(m.tool_calls or m.role not in ('user','assistant') or m.timestamp>saved.ended_at for m in stored)):
+        counts['kept'] += 1
+        return False
+    for index, entry in files:
+        row['messages'][index]['content'] += '\n'+reference(entry, row['messages'][index]['role'])
+    store.messages.replace_transcript(sid, [NewMessage(role=m['role'], content=m['content'], timestamp=m['timestamp'], reasoning=m.get('reasoning'))
+                                            for m in row['messages']], ReplaceMode.PRESERVE_EXISTING_ARCHIVE)
+    after = [(m.role, m.timestamp, m.content) for m in store.messages.read_transcript(sid)]
+    if after!=[(m['role'], m['timestamp'], m['content']) for m in row['messages']]:
+        raise ValueError('update verification failed')
+    counts['updated'] += 1
+    return True
 
 
 def unique_title(store, wanted, taken, tail):
@@ -687,20 +837,24 @@ def submit(store, pending, counts):
     return entries
 
 
-def apply_batch(home, stage, archive=None):
+def apply_batch(home, stage, archive=None, report=None, update=False):
     """Import staged sessions. With *archive*, also copy their attachment files into the profile
     and show them with their messages, in new sessions and in sessions imported earlier."""
-    todo = stage.execute("select count(*) from batch where status in ('new','unrecorded')").fetchone()[0]
+    wanted = ('new','unrecorded','existing')+(('changed',) if update else ())
+    marks = ','.join('?'*len(wanted))
+    todo = stage.execute("select count(*) from batch where status in ('new','unrecorded')"+(" or status='changed'" if update else '')).fetchone()[0]
     if not todo and not archive:
         raise ValueError('nothing to import')
+    report = report or (lambda *a: None)
+    report('backup', 0, None)
     found = known(home)
     counts = Counter()
     names = {}
     if archive:
-        for body, in stage.execute("select body from batch where status in ('new','unrecorded','existing')"):
+        for body, in stage.execute(f"select body from batch where status in ({marks})", wanted):
             names.update((k, name) for _,k,name in json.loads(body)['files'])
-    backup = snapshot(home,home/'conversation-importer'/'backups') if names or stage.execute("select 1 from batch where status='new'").fetchone() else None
-    copied = copy_files(home, archive, names) if names else {}
+    backup = snapshot(home,home/'conversation-importer'/'backups') if names or stage.execute("select 1 from batch where status='new'"+(" or status='changed'" if update else '')).fetchone() else None
+    copied = copy_files(home, archive, names, report) if names else {}
     filed = {(item.get('session'), entry.get('id')) for item in manifest(home) for entry in item.get('files') or []}
     scope = profile_scope(home=home)
     if Path(store_location(scope)).resolve()!=home/'state.db':
@@ -711,11 +865,20 @@ def apply_batch(home, stage, archive=None):
             nonlocal pending, size, turns
             record(home, submit(store, pending, counts))
             pending, size, turns = [], 0, 0
-        for status,body in stage.execute("select status,body from batch where status in ('new','unrecorded','existing') order by rowid").fetchall():
+        rows = stage.execute(f"select status,body from batch where status in ({marks}) order by rowid", wanted).fetchall()
+        for number,(status,body) in enumerate(rows):
+            report('sessions', number, len(rows))
             row = json.loads(body)
             origin = row.pop('origin')
             files = [(i, copied[k]) for i,k,_ in row.pop('files') if k in copied]
             row.pop('lineage', None)
+            if status=='changed':
+                sid = located(found, origin)
+                if refresh(store, sid, row, files, counts):
+                    record(home, [dict(kind='session', session=sid, title=row['title'], started_at=row['started_at'],
+                                       imported_at=time.time(), files=[entry for _,entry in files], **origin)])
+                    counts['files'] += len(files)
+                continue
             if status!='new':
                 sid = located(found, origin)
                 if files:
@@ -752,8 +915,9 @@ def apply_batch(home, stage, archive=None):
             turns += len(row['messages'])
         if pending:
             flush()
+        report('sessions', len(rows), len(rows))
     return dict(added=counts['added'], recorded=counts['recorded'], refused=counts['refused'], files=counts['files'],
-                attached=counts['attached'], unattached=counts['unattached'], files_missing=len(set(names)-set(copied)), backup=backup.name if backup else None)
+                attached=counts['attached'], unattached=counts['unattached'], updated=counts['updated'], kept=counts['kept'], files_missing=len(set(names)-set(copied)), backup=backup.name if backup else None)
 
 
 # Explicit opt-in only. A local memory server may itself call external providers.
@@ -801,7 +965,7 @@ def memory_items(stage):
             yield item
 
 
-def retain(stage, receipt):
+def retain(stage, receipt, report=None):
     accepted = 0
     with receipt.open('x',encoding='utf8') as log:
         for item in memory_items(stage):
@@ -816,6 +980,8 @@ def retain(stage, receipt):
                 log.write(dump(dict(document=doc,operation=result['operation_id']))+'\n')
                 log.flush()
                 accepted+=1
+                if report:
+                    report('memory', accepted, None)
             finally:
                 client.close()
     return accepted
@@ -836,20 +1002,25 @@ def sweep():
             timer.start()
 
 
-def work(j, commit, memory, files=False):
+def work(j, commit, memory, files=False, update=False):
     try:
         with closing(sqlite3.connect(j['path']/'plan.sqlite')) as stage:
+            def report(step, done, total):
+                j['progress'] = dict(step=step, done=done, total=total)
             if not commit:
-                counts = plan(j['path']/'upload',stage,known(HOME))
+                counts = plan(j['path']/'upload',stage,known(HOME),report)
                 j.update(counts=counts,approval=secrets.token_hex(16),state='ready')
             else:
-                result = apply_batch(HOME,stage,j['path']/'upload' if files else None)
+                result = apply_batch(HOME,stage,j['path']/'upload' if files else None,report,update)
                 if memory and result['added']:
                     try:
-                        result['submitted'] = retain(stage,HOME/'conversation-importer'/'backups'/(result['backup']+'.receipts'))
+                        result['submitted'] = retain(stage,HOME/'conversation-importer'/'backups'/(result['backup']+'.receipts'),report)
                     except Exception:
                         result['memory_error'] = True
                 j.update(result=result,state='done')
+        if j['state']=='done':
+            # The upload and preview are no longer needed once the import is verified.
+            j['dir'].cleanup()
     except Exception:
         j.update(state='check' if commit else 'invalid')
     finally:
@@ -902,30 +1073,29 @@ def batch(body: dict):
             commit = op=='commit'
             memory = body.get('memory') is True
             files = commit and body.get('files') is True
+            update = commit and body.get('update') is True
             if commit:
                 c = j.get('counts') or {}
-                if phase!='ready' or body.get('approval')!=j['approval'] or body.get('confirm')!='IMPORT':
+                if phase!='ready' or body.get('approval')!=j['approval']:
                     raise HTTPException(409)
-                if not (c.get('new') or c.get('unrecorded') or (files and c.get('files_present'))):
-                    raise HTTPException(409)
-                if memory and body.get('retain')!='SEND':
+                if not (c.get('new') or c.get('unrecorded') or (files and c.get('files_present')) or (update and c.get('changed'))):
                     raise HTTPException(409)
             elif phase!='upload' or j['offset']!=j['size']:
                 raise HTTPException(409)
             if any(v['state'] in ('scanning','writing') for v in jobs.values()):
                 raise HTTPException(409)
             j['state'] = 'writing' if commit else 'scanning'
-            threading.Thread(target=work,args=(j,commit,memory,files),daemon=True).start()
+            threading.Thread(target=work,args=(j,commit,memory,files,update),daemon=True).start()
             return result(dict(started=True))
         if op=='status':
-            info = {k:j[k] for k in ('state','counts','result') if k in j}
+            info = {k:j[k] for k in ('state','counts','result','progress') if k in j}
             if phase=='ready':
                 page = body.get('page',0)
                 if type(page)!=int or not 0<=page<=100000:
                     raise HTTPException(400)
                 info['approval'] = j['approval']
                 with closing(sqlite3.connect(j['path']/'plan.sqlite')) as db:
-                    rows = db.execute('select status,substr(title,1,140),json_extract(body,\'$.source\'),json_extract(body,\'$.started_at\') from batch order by rowid limit 21 offset ?', (page*20,)).fetchall()
+                    rows = db.execute('select status,substr(title,1,140),json_extract(body,\'$.source\'),json_extract(body,\'$.started_at\') from batch order by json_extract(body,\'$.started_at\') desc, rowid limit 21 offset ?', (page*20,)).fetchall()
                     info.update(rows=rows[:20],more=len(rows)>20)
             return result(info)
         raise HTTPException(409)
