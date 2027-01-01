@@ -55,6 +55,8 @@ def with_files():
 
 class TestImport(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.object(api, 'jobs', {}))
+        self.addCleanup(lambda: [j['dir'].cleanup() for j in api.jobs.values()])
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.home = Path(folder.name).resolve()
@@ -290,6 +292,94 @@ class TestImport(unittest.TestCase):
                 self.call('discard')
             finally:
                 server.shutdown()
+
+    def cloud_fixture(self):
+        def uid(n):
+            return f'{n:08x}'+'000080008000000000000000'
+        cid = 'task_e_'+uid(1750000000)
+        return dict(id=cid,title='Task',turns=[
+            dict(id=cid+'~usertrn_e_'+uid(1750000002),role='user'),
+            dict(id=cid+'~assttrn_e_'+uid(1750000010),role='assistant')])
+
+    def test_cloud_date_sources(self):
+        task = self.cloud_fixture()
+        def row():
+            return next(api.cloud_task(task['id'],task))
+        self.assertEqual(row()['started_at'],1750000000)
+        self.assertEqual(row()['origin']['turn_sources'],['inferred','inferred'])
+        task['created_at']=1750001000
+        self.assertEqual(row()['origin']['date_source'],'export')
+        self.assertEqual(row()['ended_at'],1750001000)
+        task.pop('created_at')
+        task['turns'][0]['create_time']=1750000002
+        self.assertEqual(row()['started_at'],1750000002)
+        self.assertEqual(row()['origin']['turn_sources'],['export','inferred'])
+
+    def test_cloud_bad_dates(self):
+        for bad in ('wrong', 'ffffffff','00000000','684ee181'):
+            task = self.cloud_fixture()
+            turn = task['turns'][1]
+            turn['id'] = turn['id'][:-32]+bad+turn['id'][-24:]
+            self.assertTrue(next(api.cloud_task(task['id'],task))['origin']['undated'])
+        task=self.cloud_fixture()
+        task['turns'][1]['id']='other'+task['turns'][1]['id']
+        self.assertTrue(next(api.cloud_task(task['id'],task))['origin']['undated'])
+
+    def test_cloud_partial_date(self):
+        task = self.cloud_fixture()
+        task['turns'][1].update(id='unknown',create_time=1750000011)
+        row = next(api.cloud_task(task['id'],task))
+        self.assertEqual(row['origin']['date_source'],'turn')
+        self.assertEqual(row['origin']['turn_sources'],['carried','export'])
+
+    def test_cloud_repair_is_atomic(self):
+        raw=self.legacy_cloud()
+        stage,_=self.planned(raw,api.known(self.home))
+        before=self.rows()
+        with closing(sqlite3.connect(self.home/'state.db')) as db, db:
+            db.execute("CREATE TRIGGER refuse_date BEFORE UPDATE OF timestamp ON messages BEGIN SELECT RAISE(ABORT,'forced'); END")
+        with self.assertRaises(sqlite3.IntegrityError):
+            api.apply_batch(self.home,stage,update=True)
+        self.assertEqual(self.rows(),before)
+        self.assertEqual(self.preview(raw)['counts']['repairs'],1)
+
+    def test_cloud_edit_is_kept(self):
+        raw=self.legacy_cloud()
+        ready=self.preview(raw)
+        with closing(sqlite3.connect(self.home/'state.db')) as db, db:
+            db.execute("update messages set content='Edited locally' where role='assistant'")
+        before=self.rows()
+        self.assertEqual(self.commit(ready,update=True)['result']['repair_skipped'],1)
+        self.assertEqual(self.rows(),before)
+
+    def legacy_cloud(self):
+        raw = archive({'codex.json':[self.cloud_fixture()]})
+        with patch.object(api,'CLOUD_HEX',r'never'):
+            ready=self.preview(raw)
+            self.assertEqual(self.commit(ready)['result']['cloud_undated'],1)
+        self.call('discard')
+        return raw
+
+    def test_cloud_repair(self):
+        raw=self.legacy_cloud()
+        ready=self.preview(raw)
+        self.assertEqual(ready['counts']['repairs'],1)
+        ids=self.rows('select id,session_id from messages order by id')
+        self.assertEqual(self.commit(ready,update=True)['result']['repaired'],1)
+        self.call('discard')
+        self.assertEqual(self.rows('select id,session_id from messages order by id'),ids)
+        self.assertEqual(self.rows('select title,started_at,ended_at from sessions'),[('Task',1750000000,1750000010)])
+        self.assertEqual(self.rows('select timestamp from messages order by id'),[(1750000002,),(1750000010,)])
+        self.assertEqual(self.preview(raw)['counts']['existing'],1)
+
+    def test_cloud_protect_continued(self):
+        raw=self.legacy_cloud()
+        ready=self.preview(raw)
+        with closing(sqlite3.connect(self.home/'state.db')) as db, db:
+            db.execute("update sessions set end_reason='continued'")
+        before=self.rows()
+        self.assertEqual(self.commit(ready,update=True)['result']['repair_skipped'],1)
+        self.assertEqual(self.rows(),before)
 
     def test_cloud_tasks_and_group_chats(self):
         task = dict(id='sample-task', title='Example', turns=[

@@ -41,6 +41,24 @@ function Details({summary,children}){
   return h('details',{style:{borderTop:border,padding:'12px 0'}},h('summary',{style:{cursor:'pointer',fontWeight:550}},summary),h('div',{style:{paddingTop:8}},children))
 }
 
+function cloudSummary(c,done=false){
+  const total=(c.cloud_export||0)+(c.cloud_turn||0)+(c.cloud_inferred||0)+(c.cloud_undated||0)
+  if(!total && (done||!c['codex-cloud'])) return null
+  const details=[
+    c.cloud_export&&plural(c.cloud_export,'date supplied','dates supplied'),
+    c.cloud_turn&&plural(c.cloud_turn,'date based on a later turn','dates based on later turns'),
+    c.cloud_inferred&&plural(c.cloud_inferred,'date inferred from IDs','dates inferred from IDs'),
+    `${num(c.cloud_undated??c.undated)} undated`,
+  ].filter(Boolean).join(' · ')
+  return h('div',{style:card},
+    h('strong',{},plural(total||c['codex-cloud'],'Codex Cloud task','Codex Cloud tasks')+(done?' saved':' in this export')),
+    h('div',{},details),
+    !!(c.cloud_undated??c.undated)&&h('div',{},'Undated tasks sort by import time.'),
+    !!c.repairs&&h('div',{},`Choose Update to correct dates and titles on ${num(c.repairs)} previously undated ${c.repairs===1?'task':'tasks'}. Edited or continued chats stay untouched.`),
+    !!c.repaired&&h('div',{},`Corrected dates and titles: ${num(c.repaired)}.`),
+    !done&&h('div',{style:muted},'Tasks can contain source code and diffs.'))
+}
+
 function App({ctx}){
   const [file,setFile]=useState(null), [job,setJob]=useState(null), [view,setView]=useState('pick')
   const [sent,setSent]=useState(0), [error,setError]=useState('')
@@ -103,7 +121,7 @@ function App({ctx}){
     c.group_chats&&`${plural(c.group_chats,'group chat','group chats')}: not supported yet`,
     c.oversized&&`${plural(c.oversized,'conversation','conversations')} too large for one Hermes session`,
     c.older&&`${plural(c.older,'conversation','conversations')} where Hermes already has a newer version than this export: left as ${c.older===1?'it is':'they are'}`,
-    !renew&&changed&&`${plural(changed,'conversation','conversations')} with a newer version in this export: your Hermes copy is kept unless you choose to update`,
+    !renew&&changed&&`${plural(changed,'conversation','conversations')} available to update: your Hermes copy is kept unless you choose to update`,
     c.files_missing&&`${plural(c.files_missing,'attachment','attachments')} that the export refers to but does not contain`,
     c.files_unreferenced&&`${plural(c.files_unreferenced,'file','files')} in the ZIP that no conversation uses, such as your ChatGPT library`,
     !withFiles&&canFiles&&`${plural(c.files_present,'attachment file','attachment files')}, because you chose not to include them`,
@@ -122,7 +140,7 @@ function App({ctx}){
 
     view==='pick'&&h('section',{},
       h('h1',{style:big},'Bring your ChatGPT and Claude history into Hermes'),
-      h('p',{style:muted},'Your conversations arrive with their original dates, searchable alongside everything else.'),
+      h('p',{style:muted},'Search your conversations in Hermes. Review dates before importing.'),
       h('div',{style:{...card,borderStyle:'dashed',textAlign:'center',padding:'32px 20px'},
         onDragOver:e=>e.preventDefault(),onDrop:e=>{e.preventDefault();const f=e.dataTransfer.files[0];if(f&&/\.zip$/i.test(f.name))setFile(f)}},
         h('input',{ref:picker,type:'file',accept:'.zip',style:{display:'none'},'aria-label':'Export ZIP',onChange:e=>setFile(e.target.files[0]||null)}),
@@ -139,13 +157,14 @@ function App({ctx}){
       h(Bar,{value:progress?.step==='compare'&&progress.total?progress.done/progress.total:null})),
 
     view==='review'&&h('section',{},
-      h('h1',{style:big},fresh?`${plural(fresh,'conversation','conversations')} ready to import`:changed?`${plural(changed,'conversation has','conversations have')} a newer version`:withFiles?'These conversations are already in Hermes':'Everything here is already in Hermes'),
+      h('h1',{style:big},fresh?`${plural(fresh,'conversation','conversations')} ready to import`:changed?`${plural(changed,'conversation','conversations')} ready to update`:withFiles?'These conversations are already in Hermes':'Everything here is already in Hermes'),
       h('p',{style:muted},[
         fresh&&sources.join(' · '),
         fresh&&c.first&&(month(c.first)===month(c.last)?month(c.first):`${month(c.first)} to ${month(c.last)}`),
         c.new_branches&&`includes ${plural(c.new_branches,'alternate version','alternate versions')} from edited or regenerated chats`,
         here&&`${num(here)} already in Hermes${fresh?' will be skipped':''}`,
       ].filter(Boolean).join(' · ')),
+      cloudSummary(c),
       (go||canFiles||changed>0)&&h('div',{style:card},
         changed>0&&check(update,setUpdate,`Update ${plural(changed,'conversation','conversations')} already in Hermes`,
           'Replaces your Hermes copy with the version in this export. Any chat you have continued in Hermes is left as it is.'),
@@ -160,10 +179,9 @@ function App({ctx}){
       !!left.length&&h(Details,{summary:`What will not come across (${left.length})`},
         h('ul',{style:{margin:0,paddingLeft:20}},left.map((text,i)=>h('li',{key:i},text))),
         h('p',{style:muted},'Keep the ZIP if you need any of these.')),
-      !!c['new_codex-cloud']&&h(Details,{summary:'About Codex Cloud tasks'},h('p',{style:{...muted,margin:0}},'Tasks can contain source code and diffs. The export gives them no date, so they are titled [Undated] and sorted by import time.')),
       list&&h(Details,{summary:'Browse the conversations in this export'},
         h('div',{style:{maxHeight:320,overflowY:'auto'}},list.rows.map(([status,title,source,t],i)=>h('div',{key:i,style:{padding:'6px 0',overflowWrap:'anywhere'}},
-          h('div',{},title),h('div',{style:muted},`${STATUS[status]||status} · ${NAMES[source]||source} · ${new Date(1000*t).toLocaleDateString()}`)))),
+          h('div',{},title),h('div',{style:muted},`${STATUS[status]||status} · ${NAMES[source]||source} · ${source==='codex-cloud'&&title.startsWith('[Undated] ')?'Date unavailable':new Date(1000*t).toLocaleDateString()}`)))),
         h('div',{style:{...row,paddingTop:10}},h(Button,{label:'Newer',disabled:!page,onClick:()=>task(()=>browse(page-1))}),h(Button,{label:'Older',disabled:!list.more,onClick:()=>task(()=>browse(page+1))})))),
 
     view==='write'&&h('section',{},h('h1',{style:big},fresh?`Importing ${plural(fresh,'conversation','conversations')}`:renew?`Updating ${plural(changed,'conversation','conversations')}`:'Adding pictures and files'),
@@ -172,9 +190,11 @@ function App({ctx}){
 
     view==='done'&&h('section',{},
       h('div',{style:{fontSize:34,lineHeight:1,color:'var(--ui-accent)',marginBottom:10}},'✓'),
-      h('h1',{style:big},added?`${plural(added,'conversation','conversations')} imported`:r.updated?`${plural(r.updated,'conversation','conversations')} updated`:r.attached?'Pictures and files added':'All up to date'),
-      h('p',{},added?(c.first?`Your history from ${month(c.first)} to ${month(c.last)} is now in Hermes. `:'')+'Search finds it, and each chat sits under its original date.':'Your imported chats are unchanged apart from what is listed below.'),
+      h('h1',{style:big},added?`${plural(added,'conversation','conversations')} imported`:r.updated?`${plural(r.updated,'conversation','conversations')} updated`:r.attached?'Pictures and files added':r.repair_skipped?'No dates changed':'All up to date'),
+      h('p',{},added?(c.first?`Your history from ${month(c.first)} to ${month(c.last)} is now in Hermes. `:'')+'You can find imported chats in search.':'Your imported chats are unchanged apart from what is listed below.'),
+      cloudSummary(r,true),
       h('div',{style:card},[
+        r.repair_skipped&&`Left unchanged: ${num(r.repair_skipped)} Codex Cloud tasks could not be safely matched to their original imports.`,
         added&&'✓  '+`${plural(added,'conversation','conversations')} added and checked against the export`,
         added&&r.updated&&'✓  '+`${plural(r.updated,'conversation','conversations')} updated to the version in this export`,
         r.files&&'✓  '+`${plural(r.files,'picture and file','pictures and files')} attached to their messages`,

@@ -55,7 +55,7 @@ Plan on the ZIP being gone one day. Anything this plugin does not carry across i
 | Conversation text, in order | Yes, as a native session with the platform as its source |
 | Original session and message dates | Yes |
 | Edited prompts and regenerated replies | Yes. Each alternate branch is a separate, complete session. Shared earlier messages repeat in each branch |
-| Codex Cloud tasks | Yes: the conversation, each pull request with its summary and diff, and the branch and files read in the reasoning. Tasks with no date are titled `[Undated]` and sorted by import time |
+| Codex Cloud tasks | Yes: the conversation, each pull request with its summary and diff, and the branch and files read in the reasoning. Missing dates can be inferred from matching task and turn IDs. Otherwise `[Undated]` tasks sort by import time |
 | Web citations | Yes, as ordinary links in the reply |
 | Model reasoning summaries | Yes, as the reply's reasoning, not in its text |
 | Web pages a search returned | Yes, as a list of links in the reply's reasoning (first 100 per reply) |
@@ -92,7 +92,11 @@ Requires Hermes Agent 1.1.1 or later with the default SQLite session store. Test
 5. Optionally tick **Include pictures and files**. If the export holds a newer version of a conversation you imported before, you can also tick **Update conversations already in Hermes**. Then select **Import**. Do this with the profile idle. The page shows each stage as it runs: backup, files, conversations.
 6. When the import is verified, the uploaded ZIP and preview are removed from the server. **Cancel** on the review screen does the same. Abandoned uploads are swept after an hour of inactivity while the process runs. A hard shutdown can leave temporary files behind.
 
-An import can be repeated safely. Sessions already in Hermes are skipped. They are only replaced if you tick the update option, and then only if you have not continued the chat in Hermes: the session keeps its id and dates, and its transcript is replaced with the version in the export. If an import is interrupted, some sessions may already be written. Start again with the same ZIP to import the rest.
+**Codex Cloud dates.** The review counts dates supplied by the export, inferred from IDs and unavailable. Results count only tasks actually saved. The manifest records the source for the task and each turn. Explicit dates take priority. Inference is a heuristic, not an OpenAI guarantee: only matching `task_e_` and role-specific turn IDs with the observed version and variant, plausible times since May 2025, an initial turn within five minutes and chronological turns qualify. A turn time indicates creation, not completion. If only a later turn has a usable date, the review identifies that approximation separately. Without a reliable date, the task keeps its `[Undated]` label and import-time position.
+
+**Repairing an earlier import.** Review the same ZIP and select Update. Hermes has no session date setter, so after the usual backup the plugin uses a direct SQLite transaction per eligible task to adjust only the title, session bounds and active message timestamps. The original session and message IDs stay intact. It checks ownership, the import record, original title, transcript and activity under safeguards, and skips unsafe matches. A title collision can add a short suffix. Keep the original ZIP and backup: installing an older plugin does not undo a date repair.
+
+An import can be repeated safely. Sessions already in Hermes are skipped. They are only replaced if you tick the update option, and then only if you have not continued the chat in Hermes: the session keeps its id and, except for Codex date repairs, its dates, and its transcript is replaced with the version in the export. If an import is interrupted, some sessions may already be written. Start again with the same ZIP to import the rest.
 
 ## What the counts mean
 
@@ -125,7 +129,7 @@ All paths are under the Hermes profile home.
 
 ## How it writes, and one limitation
 
-Sessions are written with the documented storage interface (`persistence_assembly`, `maintenance.import_sessions`), which preserves dates. That interface cannot record where a session came from in Hermes's own origin field. Until it can, this plugin keeps provenance in the manifest beside the profile, and Hermes's built-in "already imported" check does not recognise these sessions. See [UPSTREAM.md](UPSTREAM.md) and [NousResearch/hermes-agent#177179](https://github.com/NousResearch/hermes-agent/issues/177179).
+New sessions are written with the documented storage interface (`persistence_assembly`, `maintenance.import_sessions`), which preserves dates. That interface cannot record where a session came from in Hermes's own origin field. Until it can, this plugin keeps provenance in the manifest beside the profile, and Hermes's built-in "already imported" check does not recognise these sessions. See [UPSTREAM.md](UPSTREAM.md) and [NousResearch/hermes-agent#177179](https://github.com/NousResearch/hermes-agent/issues/177179).
 
 The reader handles `conversations.json`, numbered shards, some aggregate wrappers and nested individual ChatGPT mappings, without extracting ZIP members. Limits: 4 GiB upload, 384 MiB per conversation JSON file, 768 MiB total conversation JSON, 2 GiB expanded session data, 1 GiB per attachment file. Consecutive same-role blocks are combined. Undated turns use a preceding or conversation timestamp. Resuming an imported chat can share its content with the configured model. Treat imported instructions as untrusted.
 
@@ -137,7 +141,7 @@ Off by default, behind its own tick-box. Sends visible conversation text from ne
 
 - **Network:** none to third parties. The optional memory submission posts to `127.0.0.1:8888` only. That service may call its own model providers.
 - **Reads outside the plugin's data:** lists existing sessions through the storage interface, and reads the session database file directly to make the pre-import backup.
-- **Writes outside the plugin's data:** new sessions in the Hermes session store, and, only when you choose it, files under the profile's `images/conversation-importer/` and `attachments/conversation-importer/` folders.
+- **Writes outside the plugin's data:** new sessions, opt-in transcript updates and the SQLite date repair described above, and, only when you choose it, files under the profile's `images/conversation-importer/` and `attachments/conversation-importer/` folders.
 - **No** shell commands, background services, stored credentials, telemetry or self-updating.
 
 ## Checks

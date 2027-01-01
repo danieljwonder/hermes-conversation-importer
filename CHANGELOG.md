@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0
+
+- Recover missing Codex Cloud dates from matching task and turn IDs. Review and results distinguish supplied, inferred and missing dates.
+- Update can correct previously undated imports in place after a backup and transcript comparison. Edited or continued copies are left alone.
+
 ## 0.4.3
 
 - Adds a licence and documents the restart needed after an update. No code changes.

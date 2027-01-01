@@ -285,18 +285,72 @@ def assets(m):
     return [[k, v] for k, v in found.items() if FILE_ID.fullmatch(k)]
 
 
+# Undocumented Codex format. A UUID version alone is not evidence of a date.
+CLOUD_HEX = r'[0-9a-f]{12}8[0-9a-f]{3}[89ab][0-9a-f]{15}'
+
+
+def cloud_dates(cid, task, turns):
+    def supplied(obj):
+        for key in ('created_at', 'create_time'):
+            try:
+                value = epoch(obj.get(key))
+                if value and 0 < value <= now:
+                    return value
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+    now = time.time()
+    explicit = [supplied(t) for t in turns]
+    supplied_start = supplied(task) or explicit[0]
+    start = supplied_start
+    # Require parent binding, matching roles and a corroborating first turn.
+    inferred = []
+    if re.fullmatch('task_e_'+CLOUD_HEX, cid):
+        candidate = int(cid[7:15], 16)
+        prev = candidate
+        for turn, date in zip(turns, explicit):
+            prefix = cid + ('~usertrn_e_' if turn['role']=='user' else '~assttrn_e_')
+            if not re.fullmatch(prefix+CLOUD_HEX, turn['id']):
+                break
+            when = int(turn['id'][-32:-24], 16)
+            if not 1747353600 <= prev <= when <= now or (date and abs(date-when)>60):
+                break
+            inferred.append(when)
+            prev = when
+        if (len(inferred)!=len(turns) or inferred[0]-candidate>300
+                or (start and (abs(start-candidate)>300 or start>inferred[0]))):
+            inferred = []
+        if inferred and not start:
+            start = candidate
+    # A later dated turn is an upper bound, not an explicit creation date.
+    if not start:
+        start = next((d for d in explicit if d), None)
+    source = 'export' if supplied_start else 'inferred' if inferred else 'turn' if start else 'undated'
+    stamp = start or now
+    dates = []
+    for i, value in enumerate(explicit):
+        if value and value < stamp:
+            raise ValueError('conflicting Codex dates')
+        if value:
+            stamp, kind = value, 'export'
+        elif inferred and inferred[i]>=stamp:
+            stamp, kind = inferred[i], 'inferred'
+        else:
+            kind = 'carried' if start else 'undated'
+        dates.append((stamp,kind))
+    return start, source, dates
+
+
 def cloud_task(cid, task):
     turns = task['turns']
     if not isinstance(turns, list):
         raise ValueError('invalid turns')
     if not turns:
         return
-    base = epoch(task.get('created_at') or task.get('create_time') or turns[0].get('created_at'))
-    stamp = base or time.time()
-    start = stamp
+    base, source, dates = cloud_dates(cid, task, turns)
+    start = base or dates[0][0]
     messages, stamps = [], []
-    for turn in turns:
-        stamp = epoch(turn.get('created_at') or turn.get('create_time')) or stamp
+    for turn, (stamp, _) in zip(turns, dates):
         stamps.append([turn['id'],stamp])
         role = turn['role']
         if role not in ('user','assistant') or (not messages and role!='user'):
@@ -330,7 +384,8 @@ def cloud_task(cid, task):
         if notes:
             messages[-1]['reasoning'] = '\n\n'.join(x for x in (messages[-1].get('reasoning'), *notes) if x)
     origin = dict(tool='codex-cloud',original_id=cid,foreign_session_id='codex-cloud:'+cid,
-                  fingerprint=digest([task,'readable']),stamps=stamps,undated=not base)
+                  fingerprint=digest([task,'cloud-dates-v1' if source in ('inferred','turn') or any(k=='inferred' for _,k in dates) else 'readable']),
+                  date_source=source, turn_sources=[k for _,k in dates], stamps=stamps,undated=not base)
     title = ('' if base else '[Undated] ')+(task.get('title') or 'Codex Cloud task')
     yield dict(source='codex-cloud',title=title,origin=origin,started_at=start,
                ended_at=max(t for _,t in stamps),end_reason='imported',messages=messages,lineage=[],files=[])
@@ -515,7 +570,7 @@ def known(home):
                     own[match[1]] = row.session_id
     for item in manifest(home):
         if item.get('kind')=='session' and item.get('session') in present:
-            table[item['tool'], item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=item['session'], recorded=True, latest=latest(item))
+            table[item['tool'], item['foreign_session_id']] = dict(fingerprint=item.get('fingerprint'), session=item['session'], recorded=True, latest=latest(item), undated=item.get('undated'), title=item.get('title'), date_source=item.get('date_source'))
     return table, own
 
 
@@ -523,6 +578,11 @@ def state(found, o):
     table, own = found
     hit = table.get((o['tool'], o['foreign_session_id']))
     if hit:
+        if o['tool']=='codex-cloud' and hit.get('recorded'):
+            if hit.get('undated') and not o.get('undated'):
+                return 'changed'
+            if not hit.get('undated') and o.get('undated'):
+                return 'older'
         if hit['fingerprint']==o['fingerprint']:
             return 'existing'
         # An export older than the copy in Hermes must not roll a conversation back.
@@ -651,7 +711,10 @@ def plan(path, stage, found, report=None):
             if status=='new' and not fits(row):
                 status = 'oversized'
             if source=='codex-cloud':
+                counts['cloud_'+row['origin']['date_source']] += 1
                 counts['undated'] += int(row['origin']['undated'])
+                if status=='changed' and found[0][source,row['origin']['foreign_session_id']].get('undated') and not row['origin']['undated']:
+                    counts['repairs'] += 1
             data = dump(row)
             size += len(data.encode())
             if size>2048*MiB or len(data)>32*MiB:
@@ -827,6 +890,43 @@ def attach(store, sid, planned, files, counts):
     counts['unattached'] += sum(len(lines) for index, lines in wanted.items() if index not in done)
 
 
+def repair_cloud(home, store, sid, previous, row, origin, taken):
+    """Date-only migration. Hermes has no setter for the session bounds.
+
+    Compare under the same write lock as the update. Never replace messages,
+    touch inactive history, or trust a title or a source tag as an identity.
+    """
+    if (not previous.get('recorded') or not OWN_ID.fullmatch(sid) or not sid.endswith(suffix(origin))
+            or not store.sessions.owns_session(sid) or not fits(row)):
+        return False
+    title = unique_title(store, row['title'], taken, sid[-24:])
+    start, end = row['started_at'], row['ended_at']
+    with closing(sqlite3.connect((home/'state.db').as_uri()+'?mode=rw', uri=True)) as db, db:
+        db.execute('BEGIN IMMEDIATE')
+        old = db.execute("""SELECT title, started_at, ended_at, message_count FROM sessions
+            WHERE id=? AND end_reason='imported' AND tool_call_count=0 AND rewind_count=0
+            AND NOT EXISTS (SELECT 1 FROM session_turn_leases WHERE conversation_id=? AND expires_at>?)""",
+            (sid,sid,time.time())).fetchone()
+        if not old or old[0]!=previous['title'] or not old[0].startswith('[Undated] ') or old[1]!=old[2]:
+            return False
+        def read():
+            return db.execute("""SELECT id,role,content,reasoning,timestamp,tool_calls FROM messages
+                WHERE session_id=? AND coalesce(active,1)=1 ORDER BY id""", (sid,)).fetchall()
+        stored = read()
+        planned = row['messages']
+        if (len(stored)!=len(planned) or old[3]!=len(stored) or
+                any(m[1:]!=(p['role'],p['content'],p.get('reasoning'),old[1],None) for m,p in zip(stored,planned))):
+            return False
+        expected = [(m[0], *m[1:4], p['timestamp'], None) for m,p in zip(stored,planned)]
+        db.execute('UPDATE sessions SET title=?,started_at=?,ended_at=? WHERE id=?',(title,start,end,sid))
+        db.executemany('UPDATE messages SET timestamp=? WHERE id=? AND session_id=?',
+                       [(m[4],m[0],sid) for m in expected])
+        if read()!=expected or db.execute('SELECT title,started_at,ended_at FROM sessions WHERE id=?',(sid,)).fetchone()!=(title,start,end):
+            raise ValueError('Codex repair verification failed')
+    row['title'] = title
+    return True
+
+
 def refresh(store, sid, row, files, counts, undated=False):
     """Replace a session imported earlier with the version in this export.
 
@@ -893,6 +993,8 @@ def submit(store, pending, counts):
                     or actual!=[(m['role'], m['timestamp'], m['content']) for m in item['messages']]):
                 raise ValueError('session verification failed')
             counts['added'] += 1
+            if origin.get('date_source'):
+                counts['cloud_'+origin['date_source']] += 1
         elif saved is None:
             raise ValueError('session missing after import')
         entries.append(dict(kind='session', session=sid, title=origin.pop('title'), started_at=item['started_at'],
@@ -937,10 +1039,25 @@ def apply_batch(home, stage, archive=None, report=None, update=False):
             row.pop('lineage', None)
             if status=='changed':
                 sid = located(found, origin)
-                if refresh(store, sid, row, files, counts, origin.get('undated')):
-                    record(home, [dict(kind='session', session=sid, title=row['title'], started_at=row['started_at'],
-                                       imported_at=time.time(), files=[entry for _,entry in files], **origin)])
-                    counts['files'] += len(files)
+                if state(found, origin)!='changed':
+                    raise ValueError('preview expired')
+                previous = found[0][origin['tool'],origin['foreign_session_id']]
+                if origin['tool']=='codex-cloud' and previous.get('undated') and not origin['undated']:
+                    if not repair_cloud(home,store,sid,previous,row,origin,taken):
+                        counts['repair_skipped'] += 1
+                        continue
+                    counts['updated'] += 1
+                    counts['repaired'] += 1
+                elif not refresh(store, sid, row, files, counts, origin.get('undated')):
+                    continue
+                if origin.get('date_source'):
+                    counts['cloud_'+origin['date_source']] += 1
+                if origin.get('undated'):
+                    row['started_at'] = row['messages'][0]['timestamp']
+                    origin['stamps'] = [[k,row['started_at']] for k,_ in origin['stamps']]
+                record(home, [dict(kind='session', session=sid, title=row['title'], started_at=row['started_at'],
+                                   imported_at=time.time(), files=[entry for _,entry in files], **origin)])
+                counts['files'] += len(files)
                 continue
             if status!='new':
                 sid = located(found, origin)
@@ -979,7 +1096,8 @@ def apply_batch(home, stage, archive=None, report=None, update=False):
         if pending:
             flush()
         report('sessions', len(rows), len(rows))
-    return dict(added=counts['added'], recorded=counts['recorded'], refused=counts['refused'], files=counts['files'],
+    return dict(repaired=counts['repaired'], repair_skipped=counts['repair_skipped'],
+                **{k:v for k,v in counts.items() if k.startswith('cloud_')}, added=counts['added'], recorded=counts['recorded'], refused=counts['refused'], files=counts['files'],
                 attached=counts['attached'], unattached=counts['unattached'], updated=counts['updated'], kept=counts['kept'], files_missing=len(set(names)-set(copied)), backup=backup.name if backup else None)
 
 
